@@ -285,6 +285,10 @@ pub struct Ctx {
     priv ref_site_index: Set<RefSiteKey> = Set.new<RefSiteKey>()
     /// High-water mark of `ref_sites` entries mirrored into `ref_site_index` (`0` while unindexed).
     priv ref_sites_indexed: u64 = 0u64
+    /// Policy for body-only parse/resolve faults on top-level and `impl` `fn` items.
+    priv body_faults: blood.BodyFaultPolicy = .Strict
+    /// Deferred body-only diagnostics recorded for this item under `.Poison`.
+    priv body_poison: Vec<blood.BodyPoison> = []
 }
 
 priv const MAX_RESOLVE_DEPTH: u64 = 192
@@ -657,7 +661,7 @@ pub fn segments(s: blood.Surface, e: blood.SurfaceExprId) -> Option<Vec<str>> {
     }
 }
 
-pub struct Presented { draft: blood.Draft, presentation: blood.Presentation, expr_offsets: Vec<u32> = [], expr_ends: Vec<u32> = [], ref_sites: Vec<RefSite> = [] }
+pub struct Presented { draft: blood.Draft, presentation: blood.Presentation, expr_offsets: Vec<u32> = [], expr_ends: Vec<u32> = [], ref_sites: Vec<RefSite> = [], pub body_poison: Vec<blood.BodyPoison> = [] }
 
 /// Document ids in arena order, indexed by their attachment offset. The map is immutable
 /// throughout a batch; a provenance check and a presentation read the same selection.
@@ -917,6 +921,7 @@ pub fn resolve_session_new(move docs: Map<u32, Vec<u64>>, move snapshot: DotSnap
         fallback: move snapshot.fallback,
         hints: snapshot.hints,
         local_dots: move snapshot.local_dots,
+        body_faults: snapshot.body_faults,
     }
     let names: Vec<blood.Names> = Vec.with_capacity<blood.Names>(1)
     names.push(move snapshot.names)
@@ -940,6 +945,7 @@ pub fn resolve_session_reuse(mut sess: Session, move docs: Map<u32, Vec<u64>>, m
         fallback,
         hints,
         local_dots,
+        body_faults,
     } = move snapshot
     // `dot_candidates_into` overwrites `index` with a fresh map, so idle capacity is never reused.
     let index_next: Map<str, Vec<blood.DotCandidate>> = if index_ready {
@@ -956,6 +962,7 @@ pub fn resolve_session_reuse(mut sess: Session, move docs: Map<u32, Vec<u64>>, m
         fallback: move fallback,
         hints,
         local_dots: move local_dots,
+        body_faults,
     }
     sess.names.clear()
     sess.names.push(move new_names)
@@ -1113,6 +1120,7 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
         std_caller_ready: use_session_cache, std_caller: sc.std_caller,
         std_site_ready: use_session_cache, std_site: sc.std_site,
         record_refs, ref_sites: std.mem.take(mut sc.ref_sites), orig_exprs, orig_types, orig_pats,
+        body_faults: rest.body_faults,
     }
     c.expr_offset = it_lo
     c.expr_end = it.span.hi
@@ -1168,7 +1176,7 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
             )
             let doc_text = item_docs_direct(c.s, docs, it_lo, extra_los, it_head)
             let p = blood.Presentation { name: c.name, leaf: c.self_key.leaf, docs: doc_text, doc_form: .Raw, locals: c.binders, slots: [], type_params: c.generics, formats: c.formats }
-            let pres = Presented { draft: blood.Draft { def: c.d, open: c.open, dots }, presentation: p, expr_offsets: c.expr_offsets, expr_ends: c.expr_ends, ref_sites: c.ref_sites }
+            let pres = Presented { draft: blood.Draft { def: c.d, open: c.open, dots }, presentation: p, expr_offsets: c.expr_offsets, expr_ends: c.expr_ends, ref_sites: c.ref_sites, body_poison: c.body_poison }
             Resolving { out: ItemOut.Ok { pres }, s: c.s, names: c.names }
         }
         KindRes.Rejected { diags } => {
@@ -1304,6 +1312,6 @@ priv fn resolve_indexed(s: blood.Surface, item: u32, index: Map<u32, Vec<u64>>, 
     let p = blood.Presentation { slots, ..raw.presentation }
     Presented {
         draft: blood.Draft { def: d, open: raw.draft.open, dots: raw.draft.dots },
-        presentation: p, expr_offsets, expr_ends, ref_sites: raw.ref_sites,
+        presentation: p, expr_offsets, expr_ends, ref_sites: raw.ref_sites, body_poison: raw.body_poison,
     }
 }

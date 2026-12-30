@@ -184,6 +184,9 @@ priv fn query_check_policy(owner: blood.store_v2.Session, request: QueryRequest)
     if request.index is .Selection {
         if !(request.scope is .Roots) || before.scope != blood.store_v2.branch_scope(IMAGE_WRITER, IMAGE_BRANCH) { fail QueryFault.Invalid }
     }
+    if request.body_faults is .Poison || request.poisoned.len() != 0 {
+        return (.ReadOnly, false)
+    }
     let publication: Publication = if request.index is .Selection || workspace_roots(request.scope) || before == pin.fence { .WhenClean } else { .ReadOnly }
     let seed_parent = publication is .ReadOnly && request.index is .BranchGreen && request.scope is .Roots &&
         request.borrow_dir is .Some(_) && !request.collect_dependencies
@@ -328,6 +331,7 @@ priv fn query_evaluate_in(
     }
     let cache_dir = if reader.cache.mode is .Incremental && req_cache_dir != "" { req_cache_dir } else { "" }
     let close_cache_writable =
+        request.body_faults is .Strict && request.poisoned.len() == 0 &&
         owns_writable_local_seal(reader, publication, result, cache_dir) &&
         reader.cache.stats.install_fault is .None && reader.cache.dirty.len() == 0
     let cs = QuerySession {
@@ -338,6 +342,17 @@ priv fn query_evaluate_in(
 }
 
 pub fn QuerySession.is_clean(cs: QuerySession) -> bool { cs.result.issues.len() == 0 }
+
+/// Return the `impl`/layer/service op ordinal (`InstRequest.key.op`) for a specialized `DevKey`
+/// recorded in this session's wave parameters, or `.None` for unspecialized/released keys.
+pub fn QuerySession.instance_op(cs: QuerySession, key: DevKey) -> Option<u32> {
+    if cs.released is .Some(_) { return .None }
+    let .Some(memo) = key.specialization else { return .None }
+    let ik = inst_key(.Member(key.id), memo)
+    let .Some(raw) = cs.reader.wave.parameters.get_view(ik) else { return .None }
+    let .Ok(req) = try decode_answer<InstRequest>(raw.view_of()) else { return .None }
+    req.key.op
+}
 
 /// Releases all active read-only pack mappings held by `cs`'s cache.
 pub fn QuerySession.close(mut cs: QuerySession) { cs.reader.close() }
