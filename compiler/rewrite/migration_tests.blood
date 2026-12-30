@@ -149,7 +149,11 @@ test "migration parse accepts valid schema, defaults schema_version, and reports
     assert ld_only.needs_resolve() && ld_only.rules[0] is .Pass { pass: .LeadingDot, from_before: .None }
     let db_only = Migration.parse("Migration { rules: [.Pass { name: \"drop-batches\" }] }")?
     assert !db_only.needs_resolve() && db_only.rules[0] is .Pass { pass: .DropBatches, from_before: .None }
-    assert Pass.all().len() == 7
+    let ffi_m = "Migration { rules: [.Pass { name: \"default-ffi-symbol\" }] }"
+    let ffi_only = Migration.parse(ffi_m)?
+    assert !ffi_only.needs_resolve()
+        && ffi_only.rules[0] is .Pass { pass: .DefaultFfiSymbol, from_before: .None }
+    assert Pass.all().len() == 8
 
     // Syntax and schema errors preserve `Error.at` and parser diagnostic text (not "at byte").
     let syn_err = try Migration.parse("Migration {\n  rules: [\n")

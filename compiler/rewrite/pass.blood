@@ -33,9 +33,10 @@ pub enum Pass {
     CallableType
     AttributeSyntax
     DropBatches
+    DefaultFfiSymbol
 }
 
-priv const PASSES: [(Pass, str); 8] = [
+priv const PASSES: [(Pass, str); 9] = [
     (.NamespaceSemicolon, "namespace-semicolon"),
     (.ExplicitVisibility, "explicit-visibility"),
     (.FlipVisibility, "flip-visibility"),
@@ -44,6 +45,7 @@ priv const PASSES: [(Pass, str); 8] = [
     (.CallableType, "callable-type"),
     (.AttributeSyntax, "attribute-syntax"),
     (.DropBatches, "drop-batches"),
+    (.DefaultFfiSymbol, "default-ffi-symbol"),
 ]
 
 /// Look up a built-in pass by its kebab-case CLI name.
@@ -109,6 +111,7 @@ pub fn Pass.run(pass: Pass, text: str) -> Vec<SpanEdit> fails { Error } {
         .LeadingDot | .DropBatches => fail resolve_required_error(pass)
         .CallableType => rewrite_callable_types(text, tree)?
         .AttributeSyntax => rewrite_attribute_syntax(text, tree)?
+        .DefaultFfiSymbol => rewrite_default_ffi_symbol(text, tree)?
     }
 }
 
