@@ -1042,3 +1042,156 @@ test "resident state: take_session matches std_backing_dir and closes on mismatc
         }
     }
 }
+
+test "check_resident commits edits, reuses retained caches, and matches cold evidence" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            res_init_store("/store", "/cache", 7, "app")?
+            let initial_owner = blood.store_v2.recover_tip("/store")?.owner()
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+            let q = cutoff_request()
+
+            // First committing check advances K2 HEAD, seals `/cache`, and retains session + cache.
+            let v1 = "fn leaf() -> u64 { 1 }\nfn run() -> u64 { leaf() + 10 }"
+            let o1 = resident_state_open_session(mut state, "/store")?
+            res_stage_files(mut o1, [("main.blood", v1)])?
+            let cs1 = QuerySession.check_resident(mut state, move o1, q)?
+            assert cs1.is_clean() && cs1.cache_dir == "/cache"
+            let owner1 = cs1.result.owner
+            let eval1 = cs1.result.evaluated
+            assert owner1 != initial_owner && owner1 == eval1.fence
+            assert blood.store_v2.recover_tip("/store")?.owner() == owner1
+            let seal1 = read_seal("/cache")?
+            assert seal1.pin == eval1
+            let (obs1, _, _) = cs1.replay_evidence()?
+            let (cold_obs1, cold_iss1) = res_cold_evidence_at("/store", "/cold-1", q)?
+            assert obs1 == cold_obs1 && ro_issues_match(cs1.result.issues.view_of(), cold_iss1.view_of())
+            QuerySession.into_resident(move cs1, mut state)
+            assert ResidentState.stats(state).cache_misses == 1u64
+            assert ResidentState.stats(state).cache_hits == 0u64
+            assert ResidentState.stats(state).cache_retained == 1u64
+            assert resident_state_has_session(state) && resident_state_has_cache(state, "/cache", .BranchGreen)
+
+            // By contrast, `inspect_resident` on a staged edit does not commit or seal, clears
+            // `cache_dir`, and drops the diverged session while keeping the retained cache intact.
+            let v2 = "fn leaf() -> u64 { 2 }\nfn run() -> u64 { leaf() + 10 }"
+            let o_ro = resident_state_open_session(mut state, "/store")?
+            res_stage_files(mut o_ro, [("main.blood", v2.clone())])?
+            let cs_ro = QuerySession.inspect_resident(mut state, move o_ro, q)?
+            assert cs_ro.is_clean() && cs_ro.cache_dir == "" && cs_ro.result.owner == owner1
+            assert blood.store_v2.recover_tip("/store")?.owner() == owner1
+            assert read_seal("/cache")? == seal1
+            QuerySession.into_resident(move cs_ro, mut state)
+            assert !resident_state_has_session(state)
+            assert resident_state_has_cache(state, "/cache", .BranchGreen)
+
+            // Second `check_resident` reuses the retained cache, rechecks only `leaf`, commits `v2`,
+            // updates the seal, and retains both the new session and cache.
+            let hits_before = ResidentState.stats(state).cache_hits
+            let o2 = resident_state_open_session(mut state, "/store")?
+            res_stage_files(mut o2, [("main.blood", v2)])?
+            let cs2 = QuerySession.check_resident(mut state, move o2, q)?
+            assert cs2.is_clean() && cs2.result.stats.rebuilds == 0u64 && cs2.result.stats.checks == 1u64
+            let owner2 = cs2.result.owner
+            let eval2 = cs2.result.evaluated
+            assert owner2 != owner1 && blood.store_v2.recover_tip("/store")?.owner() == owner2
+            let seal2 = read_seal("/cache")?
+            assert seal2.pin == eval2 && seal2 != seal1
+            let (obs2, _, _) = cs2.replay_evidence()?
+            let (cold_obs2, cold_iss2) = res_cold_evidence_at("/store", "/cold-2", q)?
+            assert obs2 == cold_obs2 && ro_issues_match(cs2.result.issues.view_of(), cold_iss2.view_of())
+            QuerySession.into_resident(move cs2, mut state)
+            assert ResidentState.stats(state).cache_hits == hits_before + 1u64
+            assert resident_state_has_session(state) && resident_state_has_cache(state, "/cache", .BranchGreen)
+
+            // Repeat `check_resident` without edits hits both retained session and sealed cache.
+            let sh_before = ResidentState.stats(state).session_hits
+            let o3 = resident_state_open_session(mut state, "/store")?
+            let cs3 = QuerySession.check_resident(mut state, move o3, q)?
+            assert cs3.is_clean() && cs3.result.stats.seal_hit && cs3.result.stats.producers == 0u64
+            assert cs3.result.owner == owner2
+            QuerySession.into_resident(move cs3, mut state)
+            assert ResidentState.stats(state).session_hits == sh_before + 1u64
+            assert ResidentState.stats(state).cache_hits == hits_before + 2u64
+
+            // A refused edit leaves K2 HEAD and the seal at `v2`, and drops the diverged session
+            // and dirty cache.
+            let disc_before = ResidentState.stats(state).cache_discarded
+            let o_bad = resident_state_open_session(mut state, "/store")?
+            res_stage_files(mut o_bad, [("main.blood", "fn leaf() -> u64 { false }\nfn run() -> u64 { leaf() + 10 }")])?
+            let cs_bad = QuerySession.check_resident(mut state, move o_bad, q)?
+            assert !cs_bad.is_clean() && cs_bad.result.owner == owner2
+            assert blood.store_v2.recover_tip("/store")?.owner() == owner2
+            assert read_seal("/cache")? == seal2
+            QuerySession.into_resident(move cs_bad, mut state)
+            assert ResidentState.stats(state).cache_discarded == disc_before + 1u64
+            assert !resident_state_has_session(state) && !resident_state_has_cache(state, "/cache", .BranchGreen)
+        }
+    }
+}
+
+test "check_resident evicts opposite IndexKind only when writing and checks std_backing_dir" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            res_init_store("/img-store", "/img-cache", IMAGE_WRITER, IMAGE_BRANCH)?
+            let state = ResidentState.new()
+            defer ResidentState.close(mut state)
+            let bg_q = QueryRequest { cache_dir: "/img-cache", index: .BranchGreen, ..cutoff_request() }
+            let o0 = resident_state_open_session(mut state, "/img-store")?
+            res_stage_files(mut o0, [("main.blood", "fn a() -> u64 { 1 }\nfn b() -> u64 { a() + 2 }")])?
+            let cs0 = QuerySession.check_resident(mut state, move o0, bg_q)?
+            assert cs0.is_clean()
+            let b_id = res_find_def_id(mut cs0, IMAGE_WRITER, "b", 16)?
+            QuerySession.into_resident(move cs0, mut state)
+
+            // A `.Cold` check leaves the retained `.BranchGreen` entry untouched.
+            let ev0 = ResidentState.stats(state).cache_evicted
+            let cold_q = QueryRequest { cache_dir: "/img-cache", mode: .Cold, ..cutoff_request() }
+            let cs_cold = QuerySession.check_resident(mut state, resident_state_open_session(mut state, "/img-store")?, cold_q)?
+            assert cs_cold.is_clean() && resident_state_has_cache(state, "/img-cache", .BranchGreen)
+            assert ResidentState.stats(state).cache_evicted == ev0
+            QuerySession.into_resident(move cs_cold, mut state)
+
+            // A writing `.Selection` check on the same `cache_dir` evicts the `.BranchGreen` entry.
+            let sel_q = QueryRequest {
+                cache_dir: "/img-cache",
+                index: .Selection,
+                scope: .Roots([member_product(b_id, .Check)]),
+                ..cutoff_request()
+            }
+            let cs_sel = QuerySession.check_resident(mut state, resident_state_open_session(mut state, "/img-store")?, sel_q)?
+            assert cs_sel.is_clean() && ResidentState.stats(state).cache_evicted == ev0 + 1u64
+            QuerySession.into_resident(move cs_sel, mut state)
+            assert resident_state_has_cache(state, "/img-cache", .Selection)
+
+            // A non-writing `check_resident` (staged `.BranchGreen` `.Roots` without `borrow_dir`)
+            // leaves the opposite-kind `.Selection` entry in place.
+            let ev1 = ResidentState.stats(state).cache_evicted
+            let ro_q = QueryRequest {
+                cache_dir: "/img-cache",
+                index: .BranchGreen,
+                scope: .Roots([member_product(b_id, .Check)]),
+                ..cutoff_request()
+            }
+            let o_ro = resident_state_open_session(mut state, "/img-store")?
+            res_stage_files(mut o_ro, [("main.blood", "fn a() -> u64 { 9 }\nfn b() -> u64 { a() + 2 }")])?
+            let cs_ro = QuerySession.check_resident(mut state, move o_ro, ro_q)?
+            assert cs_ro.is_clean() && resident_state_has_cache(state, "/img-cache", .Selection)
+            assert ResidentState.stats(state).cache_evicted == ev1
+            QuerySession.into_resident(move cs_ro, mut state)
+            assert resident_state_has_cache(state, "/img-cache", .Selection)
+
+            // A mismatched `std_backing_dir` does not reuse the retained cache.
+            let hits_before = ResidentState.stats(state).cache_hits
+            let misses_before = ResidentState.stats(state).cache_misses
+            let other_bk = blood.store_v2.StdBacking.new(.Some("/sys-other"))
+            let o_other = blood.store_v2.recover_tip("/img-store", other_bk)?
+            let cs_other = QuerySession.check_resident(mut state, move o_other, sel_q)?
+            assert cs_other.is_clean()
+            cs_other.close()
+            assert ResidentState.stats(state).cache_hits == hits_before
+            assert ResidentState.stats(state).cache_misses == misses_before + 1u64
+        }
+    }
+}

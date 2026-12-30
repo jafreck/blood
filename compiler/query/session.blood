@@ -207,23 +207,48 @@ pub fn QuerySession.check_with_commit(
     query_evaluate_in(move owner, request, publication, seed_parent, .None, mut reused, on_commit)?
 }
 
+/// Like `QuerySession.check`, reusing a matching retained cache from `state` when its live seal
+/// and packs on disk are still current and recording a cache hit or miss on `state.stats()`.
+pub fn QuerySession.check_resident(
+    mut state: ResidentState,
+    move owner: blood.store_v2.Session,
+    request: QueryRequest,
+) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    let (publication, seed_parent) = query_check_policy(owner, request)?
+    query_evaluate_resident(mut state, move owner, request, publication, seed_parent)?
+}
+
 /// Like `QuerySession.inspect`, reusing a matching retained cache from `state` for a read-only
 /// evaluation without advancing K2 or writing any cache file. Leaves `cache_dir` empty on the
 /// returned `QuerySession` to match `QuerySession.inspect` (`closed(root)` skips `close-cache`).
 pub fn QuerySession.inspect_resident(mut state: ResidentState, move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
-    // Read-only inspect cannot rewrite shared `Main`/`Spare` pack directories and cannot replay a
+    let cs = query_evaluate_resident(mut state, move owner, request, .ReadOnly, false)?
+    cs.cache_dir = ""
+    cs
+}
+
+priv fn query_evaluate_resident(
+    mut state: ResidentState,
+    move owner: blood.store_v2.Session,
+    request: QueryRequest,
+    publication: Publication,
+    seed_parent: bool,
+) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    let can_write = !(publication is .ReadOnly) || seed_parent
+    // Non-writing runs cannot rewrite shared `Main`/`Spare` pack directories and cannot replay a
     // staged workspace delta, so only take the retained entry when it can replay and matches kind.
+    // Writing runs also take (and thereby evict) an opposite-`IndexKind` entry for `cache_dir`.
     let resident: Option<ResidentCache> = if query_request_reads_cache(request)
-        && query_can_replay(owner, request, .ReadOnly)
         && resident_state_matches(state, owner.dir(), owner.std_backing_dir())
-        && resident_state_has_cache(state, request.cache_dir, request.index)
+        && (can_write || (query_can_replay(owner, request, publication)
+            && resident_state_has_cache(state, request.cache_dir, request.index)))
     {
         resident_state_take_cache(mut state, request.cache_dir, request.index)
     } else { .None }
     let reused = false
     let cs = try {
         query_evaluate_in(
-            move owner, request, .ReadOnly, false, move resident, mut reused,
+            move owner, request, publication, seed_parent, move resident, mut reused,
         ) { _ => .None }?
     } catch {
         fault => {
@@ -231,7 +256,6 @@ pub fn QuerySession.inspect_resident(mut state: ResidentState, move owner: blood
             fail fault
         }
     }
-    cs.cache_dir = ""
     resident_state_record_cache_outcome(mut state, reused)
     cs
 }
