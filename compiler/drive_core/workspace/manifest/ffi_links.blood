@@ -1,0 +1,353 @@
+/// Fail-closed planner for rewriting per-OS `Ffi` link keys (`common`, `macos`, `linux`,
+/// `windows`) into `Ffi.links: [Link { .. }]` in `package.blood` manifests.
+namespace blood.drive_core
+
+priv struct FfiBlockInfo {
+    priv span: MeSpan
+    priv open_brace: u64
+    priv close_brace: u64
+    priv ffi_field_start: u64
+    priv pkg_lo: u64
+    priv names: Vec<str>
+    priv starts: Vec<u64>
+    priv vals: Vec<MeSpan>
+}
+
+priv fn is_ffi_section_key(name: str) -> bool {
+    for (key, _) in FFI_SECTION_KEYS {
+        if key == name { return true }
+    }
+    false
+}
+
+priv struct BracedConstruct {
+    priv span: MeSpan
+    priv open_brace: u64
+    priv close_brace: u64
+    priv names: Vec<str>
+    priv starts: Vec<u64>
+    priv vals: Vec<MeSpan>
+}
+
+priv fn locate_braced_construct(
+    src: str,
+    tree: blood.Surface,
+    id: blood.SurfaceExprId,
+    tag: str,
+    field: str,
+    fields: [blood.SurfaceExprField],
+) -> BracedConstruct fails { ManifestError } {
+    let expr = tree.exprs[id.index()]
+    let raw_span = me_span_bounds(src, expr.span, field)?
+    let head_span = match expr.kind {
+        blood.SurfaceExprKind.Construct { head, .. } =>
+            me_span_bounds(src, tree.exprs[head.index()].span, tag)?
+        _ => fail ManifestError.ExpectedTag { at: expr.span, want: tag.clone() }
+    }
+    let head_lo = head_span.raw.lo.to_u64()
+    let head_hi = head_span.raw.hi.to_u64()
+    let span_hi = raw_span.raw.hi.to_u64()
+    if span_hi < head_hi + 2u64 {
+        fail ManifestError.WrongShape {
+            at: expr.span, field: field.clone(), want: "a braced $tag literal",
+        }
+    }
+    let open_brace = me_skip_trivia(src, head_hi, span_hi)
+    if open_brace >= span_hi || src.byte(open_brace) != '{' {
+        fail ManifestError.WrongShape {
+            at: expr.span, field: field.clone(), want: "a braced $tag literal",
+        }
+    }
+    let names: Vec<str> = []
+    let starts: Vec<u64> = []
+    let vals: Vec<MeSpan> = []
+    let prev_hi = open_brace + 1u64
+    for f in fields {
+        let vs = me_span_bounds(src, tree.exprs[f.value.index()].span, f.name)?
+        let vlo = vs.raw.lo.to_u64()
+        let vhi = vs.raw.hi.to_u64()
+        if vlo < prev_hi || vhi >= span_hi {
+            fail ManifestError.WrongShape {
+                at: vs.raw,
+                field: f.name.clone(),
+                want: "ordered $tag field spans",
+            }
+        }
+        let name_at = me_skip_trivia(src, prev_hi, vlo)
+        starts.push(if name_at < vlo { name_at } else { vlo })
+        names.push(f.name.clone())
+        vals.push(vs)
+        let np = me_skip_trivia(src, vhi, span_hi)
+        prev_hi = if np < span_hi && src.byte(np) == ',' { np + 1u64 } else { vhi }
+    }
+    let close_brace = me_skip_trivia(src, prev_hi, span_hi)
+    if close_brace >= span_hi || src.byte(close_brace) != '}' {
+        fail ManifestError.WrongShape {
+            at: expr.span, field: field.clone(), want: "a braced $tag literal",
+        }
+    }
+    let span = MeSpan {
+        raw: blood.TextSpan { lo: head_lo.to_u32(), hi: (close_brace + 1u64).to_u32() },
+    }
+    BracedConstruct { span, open_brace, close_brace, names, starts, vals }
+}
+
+priv fn inspect_ffi_block(
+    src: str,
+    tree: blood.Surface,
+    root: blood.SurfaceExprId,
+) -> Option<FfiBlockInfo> fails { ManifestError } {
+    let root_expr = tree.exprs[root.index()]
+    let (pkg_name, pkg_fields_list) = pkg_tag(tree, root, "Package")?
+    if pkg_name != "Package" {
+        fail ManifestError.ExpectedTag { at: root_expr.span, want: "Package" }
+    }
+    let .Some(ffi_raw_id) = pkg_field(pkg_fields_list, "ffi") else { return .None }
+    let ffi_expr = tree.exprs[ffi_raw_id.index()]
+    if ffi_expr.kind is blood.SurfaceExprKind.ImplicitVariant { name: "None" } {
+        return .None
+    }
+    let pkg = locate_braced_construct(
+        src, tree, root, "Package", "Package", pkg_fields_list.view_of(),
+    )?
+    let pkg_lo = pkg.span.raw.lo.to_u64()
+    let ffi_start_opt: Option<u64> = for i in 0..pkg.names.len() {
+        if pkg.names[i] == "ffi" { break .Some(pkg.starts[i]) }
+    } else { .None }
+    let ffi_field_start = ffi_start_opt
+        ?? me_span_bounds(src, ffi_expr.span, "ffi")?.raw.lo.to_u64()
+    let (tag, _) = pkg_tag(tree, ffi_raw_id, "Ffi", .Some("ffi"))?
+    let ffi_id = if tag == "Some" {
+        let some_fields = pkg_fields(tree, ffi_raw_id, "Some", ["value"], .Some("ffi"))?
+        pkg_need(tree, ffi_raw_id, some_fields, "Some", "value")?
+    } else {
+        ffi_raw_id
+    }
+    let fields = pkg_fields(
+        tree,
+        ffi_id,
+        "Ffi",
+        ["symbols", "archives", "links", "common", "macos", "linux", "windows"],
+        .Some("ffi"),
+    )?
+    let ffi = locate_braced_construct(src, tree, ffi_id, "Ffi", "ffi", fields.view_of())?
+    let BracedConstruct { span, open_brace, close_brace, names, starts, vals } = move ffi
+    .Some(FfiBlockInfo {
+        span, open_brace, close_brace, ffi_field_start, pkg_lo, names, starts, vals,
+    })
+}
+
+priv fn parse_ffi_block(path: str, src: str) -> Option<FfiBlockInfo> fails { WorkspaceFault } {
+    let (tree, root) = try { blood.parse_data_expr(src)? } catch {
+        blood.Rejected { diags } => fail WorkspaceFault.Malformed {
+            path: path.clone(),
+            at: pkg_rejected_at(src, diags, "not a `Package { .. }` value"),
+        }
+    }
+    try { inspect_ffi_block(src, tree, root)? } catch {
+        err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(src, err) }
+    }
+}
+
+priv fn push_quoted_list_field(mut parts: Vec<str>, key: str, items: [str]) {
+    if items.len() == 0 { return }
+    let quoted: Vec<str> = [blood.print.quoted_item(item) for item in items]
+    parts.push("$key: [${std.text.join(quoted, ", ")}]")
+}
+
+priv fn render_link_entry(
+    link: LinkSpec,
+    multiline: bool,
+    item_indent: str,
+    inner_indent: str,
+    use_comma: bool,
+    eol: str,
+) -> str {
+    let parts: Vec<str> = []
+    match link.target {
+        .All => ()
+        .Apple => parts.push("target: \"apple\"")
+        .Os(os) => parts.push("target: \"${os.word()}\"")
+        .Exact(t) => parts.push("target: \"${native_archive_target_name(t)}\"")
+    }
+    push_quoted_list_field(mut parts, "c_sources", link.c_sources.view_of())
+    push_quoted_list_field(mut parts, "include_dirs", link.include_dirs.view_of())
+    push_quoted_list_field(mut parts, "c_flags", link.c_flags.view_of())
+    push_quoted_list_field(mut parts, "libs", link.libs.view_of())
+    push_quoted_list_field(mut parts, "lib_dirs", link.lib_dirs.view_of())
+    push_quoted_list_field(mut parts, "frameworks", link.frameworks.view_of())
+    push_quoted_list_field(mut parts, "ld_flags", link.ld_flags.view_of())
+    if parts.len() == 0 { return "Link {}" }
+    let single = "Link { ${std.text.join(parts, ", ")} }"
+    let suffix_len: u64 = if use_comma { 1 } else { 0 }
+    if !multiline || item_indent.len() + single.len() + suffix_len <= 100 {
+        return single
+    }
+    let sep = if use_comma { "," } else { "" }
+    let out = "Link {$eol"
+    for part in parts {
+        out.push("$inner_indent$part$sep$eol")
+    }
+    out.push("$item_indent}")
+    out
+}
+
+priv fn render_ffi_links_field(
+    src: str,
+    info: FfiBlockInfo,
+    first_idx: u64,
+    links: [LinkSpec],
+) -> str {
+    let eol = me_eol(src)
+    let is_multiline = me_has_newline(src, info.open_brace, info.close_brace)
+    let (use_comma, _) = me_comma_style(src, info.vals, info.close_brace)
+    if !is_multiline {
+        let items: Vec<str> = [
+            render_link_entry(l, false, "", "", false, eol) for l in links
+        ]
+        return "links: [${std.text.join(items, ", ")}]"
+    }
+    let ffi_indent = me_line_indent(src, info.span.raw.lo.to_u64())
+    let pkg_step = me_indent_step(src, info.pkg_lo, me_line_indent(src, info.ffi_field_start))
+    let first_at = info.starts[first_idx]
+    let field_indent = if me_only_hspace_before(src, first_at) {
+        me_line_indent(src, first_at)
+    } else {
+        "$ffi_indent$pkg_step"
+    }
+    let step = if field_indent.len() > ffi_indent.len() && field_indent.starts_with(ffi_indent) {
+        field_indent[ffi_indent.len()..field_indent.len()].clone()
+    } else {
+        pkg_step
+    }
+    let item_indent = "$field_indent$step"
+    let inner_indent = "$item_indent$step"
+    let suffix = if use_comma { "," } else { "" }
+    let out = "links: [$eol"
+    for l in links {
+        let entry = render_link_entry(l, true, item_indent, inner_indent, use_comma, eol)
+        out.push("$item_indent$entry$suffix$eol")
+    }
+    out.push("$field_indent]")
+    out
+}
+
+priv fn find_ffi_comment_blocker(src: str, info: FfiBlockInfo, indices: [u64]) -> Option<u64> {
+    let n = info.vals.len()
+    for idx in indices {
+        let name_at = info.starts[idx]
+        let val_hi = info.vals[idx].raw.hi.to_u64()
+        if slice_has_comment(src, name_at, val_hi) { return .Some(name_at) }
+        let next_limit = if idx + 1 < n { info.starts[idx + 1] } else { info.close_brace }
+        if me_own_line_end(src, val_hi, next_limit) is .Some(le) && le.has_comment {
+            return .Some(name_at)
+        }
+    }
+    for k in 1..indices.len() {
+        let idx = indices[k]
+        let prev_hi = info.vals[idx - 1].raw.hi.to_u64()
+        let gap_lo = match me_own_line_end(src, prev_hi, info.starts[idx]) {
+            .Some(le) => le.after_eol
+            .None => prev_hi
+        }
+        if me_has_comment(src, gap_lo, info.starts[idx]) { return .Some(info.starts[idx]) }
+    }
+    .None
+}
+
+priv fn plan_one_ffi_links(
+    mut disk: Disk,
+    clean: str,
+    target: LocalManifestTarget,
+    overrides: [(str, str)],
+    mut plan: ManifestRewritePlan,
+) needs { std.os.Libc } fails { WorkspaceFault } {
+    let (path, text) = read_local_manifest(mut disk, clean, target.dir, target.rel, overrides)?
+    let decoded = pkg_decode_at(path, text)?
+    let is_member = target.role is .Member
+    if is_member && target.need_dirs {
+        let _ = walk_member_src(
+            mut disk, clean, target.dir, decoded.src, true, false, mut plan.walk_dirs,
+        )?
+    }
+    if !target.selected { return }
+    plan.scanned += 1
+    let .Some(ffi) = decoded.ffi else { return }
+    let .Some(info) = parse_ffi_block(path, text)? else { return }
+    let sec_indices: Vec<u64> = []
+    for i in 0..info.names.len() {
+        if is_ffi_section_key(info.names[i]) { sec_indices.push(i) }
+    }
+    if sec_indices.len() == 0 { return }
+    let msg = "`ffi` link section contains or borders a comment that would be dropped; move it"
+    msg.push(" or remove it, then re-run")
+    if find_ffi_comment_blocker(text, info, sec_indices.view_of()) is .Some(off) {
+        plan.blocked.push(make_manifest_note(target.rel, text, off, msg))
+        return
+    }
+    let first_idx = sec_indices[0]
+    let first_name = info.names[first_idx].clone()
+    let first_off = info.starts[first_idx]
+    let remove_names: Vec<str> = []
+    let k = sec_indices.len()
+    while k > 1 {
+        k -= 1
+        remove_names.push(info.names[sec_indices[k]].clone())
+    }
+    let rendered = render_ffi_links_field(text, info, first_idx, ffi.links.view_of())
+    let cur = text.clone()
+    for rname in remove_names {
+        let .Some(ci) = parse_ffi_block(path, cur)? else { return }
+        let ri: Option<u64> = for i in 0..ci.names.len() {
+            if ci.names[i] == rname { break .Some(i) }
+        } else { .None }
+        let .Some(idx) = ri else { return }
+        let .Some((from, to)) = field_removal_range(
+            cur, ci.vals.view_of(), idx, ci.starts[idx], ci.close_brace,
+        ) else {
+            plan.blocked.push(make_manifest_note(target.rel, text, first_off, msg))
+            return
+        }
+        cur = try { me_splice(cur, from, to, "", ci.vals[idx].raw, rname)? } catch {
+            err => fail WorkspaceFault.Malformed {
+                path: path.clone(), at: pkg_error_at(cur, err),
+            }
+        }
+    }
+    let .Some(fi_info) = parse_ffi_block(path, cur)? else { return }
+    let fi_opt: Option<u64> = for i in 0..fi_info.names.len() {
+        if fi_info.names[i] == first_name { break .Some(i) }
+    } else { .None }
+    let .Some(fi) = fi_opt else { return }
+    let next = try {
+        me_splice(
+            cur, fi_info.starts[fi], fi_info.vals[fi].raw.hi.to_u64(), rendered,
+            fi_info.vals[fi].raw, "ffi",
+        )?
+    } catch {
+        err => fail WorkspaceFault.Malformed { path: path.clone(), at: pkg_error_at(cur, err) }
+    }
+    let _ = pkg_decode_at(path, next)?
+    if next != text {
+        plan.edits.push(ManifestRewritePlan.Edit { rel: target.rel.clone(), base: text, next })
+    }
+}
+
+/// Plan fail-closed rewrites from per-OS `Ffi` link keys (`common`, `macos`, `linux`, `windows`)
+/// to `Ffi.links: [Link { .. }]` across local `package.blood` manifests under `root`.
+/// `in_dirs` holds normalized checkout-relative directory filters (`""` for the workspace root);
+/// `overrides` supplies in-memory manifest text from earlier manifest passes in the same run.
+pub fn manifest_plan_ffi_links(
+    mut disk: Disk,
+    root: str,
+    in_dirs: [str],
+    overrides: [(str, str)] = [],
+) -> ManifestRewritePlan needs { std.os.Libc } fails { WorkspaceFault } {
+    let (clean, _, targets) = collect_local_manifests(mut disk, root, in_dirs)?
+    let plan = ManifestRewritePlan {}
+    for target in targets {
+        plan_one_ffi_links(mut disk, clean, target, overrides, mut plan)?
+    }
+    plan.walk_dirs.sort()
+    plan
+}
