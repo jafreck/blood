@@ -141,6 +141,7 @@ pub struct Wave {
     obs: ObsTables = ObsTables {}
     issues: Vec<QueryIssue> = []
     body_faults: blood.BodyFaultPolicy = .Strict
+    callee_loans: CalleeLoanMode = .Exact
     pre_poison: Map<blood_core.DefId, Vec<blood.BodyPoison>> = Map.new()
     poisoned_ids: Set<blood_core.DefId> = Set.new()
     poisoned: Vec<PoisonRecord> = []
@@ -1306,6 +1307,7 @@ priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(
         r.memo = move wave.memo
         r.profile = wave.profile
         r.body_faults = wave.body_faults
+        r.callee_loans = wave.callee_loans
         r.pre_poison = std.mem.take(mut wave.pre_poison)
         r.poisoned_ids = std.mem.take(mut wave.poisoned_ids)
         r.new_poison.clear()
@@ -4021,6 +4023,7 @@ priv fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     if cache.options_changed { let _ = wave.changed.insert(close_target_key()) }
     if cache.instance_changed { let _ = wave.changed.insert(instance_target_key()) }
     wave.body_faults = request.body_faults
+    wave.callee_loans = request.callee_loans
     if request.poisoned.len() != 0 {
         wave.pre_poison = request.poisoned.clone()
         for pid in request.poisoned.keys_view() {
@@ -7165,7 +7168,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
     // `wave.computed` is append-only inside `run_frontier` (same invariant as `f.settled`), so
     // each settled `.Access` member is inspected for const baking once per `run_frontier` call.
     let bake_cursor: u64 = 0
-    if wave.body_faults is .Strict && canonical_cold(cache, wave) && width >= 2 && dag_pool_width() >= 2 {
+    if wave.body_faults is .Strict && wave.callee_loans is .Exact && canonical_cold(cache, wave) && width >= 2 && dag_pool_width() >= 2 {
         if run_frontier_dag(mut f, mut cache, mut owner, mut wave, stage, width, mut questions)? {
             if !schedule_checked_const_bakes(mut cache, mut owner, mut wave, mut bake_cursor)? { return }
         }

@@ -224,6 +224,19 @@ pub struct QueryRequest {
     /// Pre-poisoned `fn` / `impl`-method bodies recorded during parse/resolve under `.Poison`.
     /// Non-empty forces a read-only, non-persisted evaluation and invalidates those members' forms.
     pub poisoned: Map<blood_core.DefId, Vec<blood.BodyPoison>> = Map.new()
+    /// How `Access` and `Unit` obtain callee loan summaries and ABIs. `.SignatureCeiling` avoids
+    /// checking or lowering un-demanded callees and forces a read-only, non-persisted evaluation.
+    pub callee_loans: CalleeLoanMode = .Exact
+}
+
+/// How `Access` and `Unit` resolve callee loan summaries and call interfaces.
+@derive(Eq, Copy)
+pub enum CalleeLoanMode {
+    /// Demand every callee's `.Access` loan summary and `.Instance` `{Abi, Failure}` (default).
+    Exact
+    /// Use conservative signature-only `blood.own.sig_loan_ceiling` summaries and project
+    /// un-demanded callee ABIs from `Contract.Signature` + `InstRequest` (always read-only).
+    SignatureCeiling
 }
 
 /// One function or `impl` method whose body was poisoned under [[blood.BodyFaultPolicy.Poison]].

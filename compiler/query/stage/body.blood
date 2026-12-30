@@ -74,6 +74,10 @@ priv fn body_loan_tracked<R: blood_core.Reads + FrontReads>(mut ctx: R, id: bloo
 /// `env` at `row` when a poisoned or deferred callee yields `.Ceiling(.None)` (or `.Refused` under
 /// `.Poison`), and marking this caller `RunOnly` via `Reads.untracked`.
 priv fn body_loan_in<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, env: blood.Sigs, row: u64, mut unsettled: bool) -> Option<blood.FactsSig> fails { blood_core.ReadFault } {
+    if FrontReads.callee_loans(mut ctx) is .SignatureCeiling {
+        blood_core.Reads.untracked(mut ctx, .UnknownReach)
+        return blood.own.sig_loan_ceiling(env, row.to_u32())
+    }
     let got = FrontReads.loan(mut ctx, id)?
     match move got {
         .Ready(facts) => facts
@@ -109,6 +113,10 @@ priv fn body_loan_in<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_cor
 /// synthesize an initial `FactsSig` for `.Unsettled` `.Fn` ring peers, so callers discarding the
 /// summary need no `Signature` read; a refused provider blocks this member via `FrontReads.loan`.
 priv fn body_require_access<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId) fails { blood_core.ReadFault } {
+    if FrontReads.callee_loans(mut ctx) is .SignatureCeiling {
+        blood_core.Reads.untracked(mut ctx, .UnknownReach)
+        return
+    }
     if FrontReads.loan(mut ctx, id)? is .Refused | .Ceiling(_) {
         blood_core.Reads.untracked(mut ctx, .UnknownReach)
     }
@@ -302,6 +310,23 @@ priv fn splice_bodies<R: blood_core.Reads + FrontReads>(mut ctx: R, mut v: SigsV
             blood_core.Reads.untracked(mut ctx, .UnknownReach)
             continue
         }
+        if FrontReads.callee_loans(mut ctx) is .SignatureCeiling {
+            // Skip non-inline closure receivers so lazy streaming only opens bodies `expand_cfg`
+            // actually needs to splice.
+            let sr_opt: Option<u32> = try { .Some(SigsView.row(mut v, mut ctx, id)?) } catch {
+                fault => { record_need(mut ctx, mut waiting, fault)?; .None }
+            }
+            if sr_opt is .Some(sr) {
+                let snode = v.env.sig_view(sr.to_u64()).node
+                let may_splice = match snode {
+                    .Fn { inline, has_requires, intrinsic, .. } => inline && !has_requires && intrinsic is .None
+                    .Impl { op_inline, .. } => for oi in op_inline { if oi.inline && !oi.has_requires { break true } } else { false }
+                    .Layer { routes, .. } => for rt in routes { if rt is .Written { inline_uses: .Some, has_requires: false, .. } { break true } } else { false }
+                    _ => false
+                }
+                if !may_splice { continue }
+            } else { continue }
+        }
         let input: Option<(FrontTypesAnswer, bool)> = try { .Some(body_input(mut ctx, id)?) } catch {
             fault => { record_need(mut ctx, mut waiting, fault)?; .None }
         }
@@ -491,6 +516,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     if waiting is .Some(fault) { fail fault }
     let (types, has_contract_bounds) = got ?? fail blood_core.ReadFault.Inconsistent
     let poison_mode = FrontReads.body_faults(mut ctx) is .Poison
+    let lazy_loans = FrontReads.callee_loans(mut ctx) is .SignatureCeiling
     let already_poisoned = poison_mode && FrontReads.is_poisoned(mut ctx, id)
     if already_poisoned { blood_core.Reads.untracked(mut ctx, .UnknownReach) }
     let def_hash = v.env.defs[own_row.to_u64()]
@@ -598,7 +624,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     try { body_layouts(mut ctx, mut v, own_row, cfg, ops, bodies, mut layout_access)? } catch {
         fault => record_need(mut ctx, mut waiting, fault)?
     }
-    if body_needs_op_from_check(v.env.sig_view(own_row.to_u64())) {
+    if lazy_loans || body_needs_op_from_check(v.env.sig_view(own_row.to_u64())) {
         try { SigsView.complete(mut v, mut ctx)? } catch {
             fault => record_need(mut ctx, mut waiting, fault)?
         }
@@ -745,6 +771,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             if as_id(owner) == id || row >= env.sig_count() { continue }
             let svc_sig = env.sig_view(row)
             if !(svc_sig.node is blood.SigNode.Service { defaults, .. } && defaults.len() != 0) { continue }
+            if lazy_loans { blood_core.Reads.untracked(mut ctx, .UnknownReach); continue }
             try { let _ = body_loan(mut ctx, as_id(owner), svc_sig)? } catch {
                 fault => record_need(mut ctx, mut waiting, fault)?
             }
@@ -755,8 +782,12 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             if tr_sig.node is .Trait { defaults, .. } && defaults.len() != 0 {
                 let already = blood.Sigs.slot_of(env, row, n_slots) is .Some(s) && s < called.len() && called[s]
                 if !already && row < env.lineages.len() && qt_lineage(env.lineages[row]) is .Some(owner) && as_id(owner) != id {
-                    try { let _ = body_loan(mut ctx, as_id(owner), tr_sig)? } catch {
-                        fault => record_need(mut ctx, mut waiting, fault)?
+                    if lazy_loans {
+                        blood_core.Reads.untracked(mut ctx, .UnknownReach)
+                    } else {
+                        try { let _ = body_loan(mut ctx, as_id(owner), tr_sig)? } catch {
+                            fault => record_need(mut ctx, mut waiting, fault)?
+                        }
                     }
                 }
             }
@@ -778,6 +809,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         if row >= env.sig_count() { continue }
         let const_sig = env.sig_view(row)
         if !(const_sig.node is blood.SigNode.Const) { continue }
+        if lazy_loans { blood_core.Reads.untracked(mut ctx, .UnknownReach); continue }
         try { let _ = body_loan(mut ctx, as_id(target), const_sig)? } catch {
             fault => record_need(mut ctx, mut waiting, fault)?
         }
@@ -865,7 +897,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         fault => record_need(mut ctx, mut waiting, fault)?
     }
     if waiting is .Some(fault) { fail fault }
-    if grouped && (poison_mode || value_loans.has_unsettled || body_has_unsettled_std_reach(mut ctx, id, env, derived_primaries, unsettled_calls.view_of(), mut package_cache)?) {
+    if grouped && (poison_mode || lazy_loans || value_loans.has_unsettled || body_has_unsettled_std_reach(mut ctx, id, env, derived_primaries, unsettled_calls.view_of(), mut package_cache)?) {
         // `AccessWork` does not replay `body_check_std_reach` or `SigValue.Call` checks against
         // settled peer `host_reach`. Returning no outputs and no work forces `access_ring` and
         // `loan_attempt` to fall back to `IterateLoans` followed by `VerifyLoans`.

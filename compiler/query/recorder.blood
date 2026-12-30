@@ -47,6 +47,7 @@ pub struct WaveRecorder {
     // only: never a read, never part of an answer, and kept only inside a shared frontier.
     priv hints: Vec<blood_core.Product> = []
     body_faults: blood.BodyFaultPolicy = .Strict
+    callee_loans: CalleeLoanMode = .Exact
     pre_poison: Map<blood_core.DefId, Vec<blood.BodyPoison>> = Map.new()
     poisoned_ids: Set<blood_core.DefId> = Set.new()
     new_poison: Vec<PoisonRecord> = []
@@ -311,6 +312,8 @@ pub trait FrontReads {
     fn note_access(mut ctx: Self, stats: blood.drive_core.AccessPhaseStats, bir_verify_ns: u64) {}
     /// Active [[blood.BodyFaultPolicy]] for this evaluation (`.Strict` by default).
     fn body_faults(mut ctx: Self) -> blood.BodyFaultPolicy { .Strict }
+    /// Active [[CalleeLoanMode]] for this evaluation (`.Exact` by default).
+    fn callee_loans(mut ctx: Self) -> CalleeLoanMode { .Exact }
     /// Parse/resolve-time deferred body diagnostics for `id` under `.Poison`.
     fn pre_poison(mut ctx: Self, id: blood_core.DefId) -> Vec<blood.BodyPoison> from {} { let _ = id; [] }
     /// Whether `id` is already known poisoned in this `.Poison` evaluation.
@@ -1634,6 +1637,7 @@ impl FrontReads for WaveRecorder {
         store_reflection_into(mut r, id, h, mut world, read, move raw, move entry)
     }
     fn body_faults(mut r: Self) -> blood.BodyFaultPolicy { r.body_faults }
+    fn callee_loans(mut r: Self) -> CalleeLoanMode { r.callee_loans }
     fn pre_poison(mut r: Self, id: blood_core.DefId) -> Vec<blood.BodyPoison> { recorder_pre_poison(r, id) }
     fn is_poisoned(mut r: Self, id: blood_core.DefId) -> bool { recorder_is_poisoned(r, id) }
     fn note_poison(mut r: Self, move rec: PoisonRecord) { r.new_poison.push(move rec) }
@@ -2133,6 +2137,7 @@ struct FrontierJob<S> {
     reconcile: bool
     profile: bool = false
     body_faults: blood.BodyFaultPolicy = .Strict
+    callee_loans: CalleeLoanMode = .Exact
     stage: S
     next: u64
     order: [u64]
@@ -2258,7 +2263,7 @@ fn loan_attempt(horizon: u64, dag: u64, at: blood_core.SnapshotId, members: [blo
 /// final sites escape. From `RING_PAR_MIN` members on a multi-worker round,
 /// the attempts and the lowering after the solve run on the pool.
 priv fn frontier_loans<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJob<S>, members: Vec<blood_core.Product>) -> Finished {
-    if job.body_faults is .Poison { return .Ring }
+    if job.body_faults is .Poison || job.callee_loans is .SignatureCeiling { return .Ring }
     for p in members { if !(p.phase is .Access) { return .Ring } }
     if !joint_solver(job.stage, job.fence.head, members) { return .Ring }
     let n = members.len()
@@ -2459,6 +2464,7 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
         r.dag = job.dag
         r.profile = job.profile
         r.body_faults = job.body_faults
+        r.callee_loans = job.callee_loans
         let result = try blood_core.Stage.produce(job.stage, mut r, product)
         let end = std.rt.monotonic_ns()
         let cpu_ns: Option<u64> = if job.profile { blood.drive_core.profile_cpu_delta_ns(cpu0, std.rt.thread_cpu_ns()) } else { .None }
@@ -2523,13 +2529,13 @@ fn Lane.collect(mut lane: Lane) -> Replies {
     part
 }
 
-priv fn frontier_share<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut lanes: Vec<Lane>, stage: S, horizon: u64, order: [u64], fence: blood_core.PublishFence, domains: StageDomains, tasks: [Claim], groups: [QueryGroup], width: u64, reconcile: bool, profile: bool, body_faults: blood.BodyFaultPolicy) -> Round {
+priv fn frontier_share<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut lanes: Vec<Lane>, stage: S, horizon: u64, order: [u64], fence: blood_core.PublishFence, domains: StageDomains, tasks: [Claim], groups: [QueryGroup], width: u64, reconcile: bool, profile: bool, body_faults: blood.BodyFaultPolicy, callee_loans: CalleeLoanMode) -> Round {
     let count = if width < 2 { 1u64 } else if width > tasks.len { tasks.len } else { width }
     let next = std.sync.Atomic.new<u32>(count.to_u32())
     if lanes.len() < count { lanes.reserve(count - lanes.len()) }
     while lanes.len() < count { lanes.push(Lane {}) }
     let lane_count = lanes.len()
-    let job = FrontierJob { lane: 0, lane_count, width, reconcile, profile, body_faults, stage, next: std.rt.atomic_addr(next), order, horizon, fence, domains, tasks, groups }
+    let job = FrontierJob { lane: 0, lane_count, width, reconcile, profile, body_faults, callee_loans, stage, next: std.rt.atomic_addr(next), order, horizon, fence, domains, tasks, groups }
     if count == 1 { frontier_worker(job, mut lanes[0]) } else {
         let batch = std.buf.slice_mut<Lane>(mut lanes.items, 0, count)
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -2667,8 +2673,9 @@ fn frontier_batch<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut owner: blood
     let reconcile = wave.reconcile
     let profile = wave.profile
     let body_faults = wave.body_faults
+    let callee_loans = wave.callee_loans
     let (round, back) = with_shared_horizon(move snapshot, |raw: u64| -> Round {
-        frontier_share(mut lanes, stage, raw, order.view_of(), fence, domains, tasks, groups, width, reconcile, profile, body_faults)
+        frontier_share(mut lanes, stage, raw, order.view_of(), fence, domains, tasks, groups, width, reconcile, profile, body_faults, callee_loans)
     }) ?? fail QueryFault.SchedulerFault
     // Promote any deriver first demanded in this round into the single shared Horizon cache and
     // drop per-lane duplicate copies of it so 18 lanes share one decoded module.

@@ -1542,6 +1542,7 @@ priv fn qt_run_types<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
 /// itself, after reads that only wait. Only a graph Access walks as published names any
 /// (`qt_loan_graph`).
 priv fn qt_access_hints<R: FrontReads>(mut ctx: R, id: blood_core.DefId, types: FrontTypesAnswer, closed: blood.Sigs) {
+    if FrontReads.callee_loans(mut ctx) is .SignatureCeiling { return }
     let wants = qt_access_wants(id, types, qt_const_slots(closed))
     for dep in wants { FrontReads.hint(mut ctx, member_product(dep, .Access)) }
 }
