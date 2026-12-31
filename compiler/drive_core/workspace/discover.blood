@@ -936,7 +936,16 @@ priv fn discover_program(
         pkg_allow_ffi_test_deps(found, pkgs, ffi_deps.view_of(), ffi_test_deps.view_of())
     } else { [] }
     let names = Map.with_capacity<blood.PackageId, str>(pkgs.len())
-    for i in 0..pkgs.len() { names.insert(pkgs[i].id, found[i].manifest.name.clone()) }
+    let versions = Map.with_capacity<str, str>(pkgs.len())
+    if root_pkg is Option.Some(rm) && rm.name.len() > 0u64 && rm.version.len() > 0u64 {
+        versions.insert(rm.name.clone(), rm.version.clone())
+    }
+    for i in 0..pkgs.len() {
+        names.insert(pkgs[i].id, found[i].manifest.name.clone())
+        if found[i].manifest.name.len() > 0u64 && found[i].manifest.version.len() > 0u64 {
+            versions.insert(found[i].manifest.name.clone(), found[i].manifest.version.clone())
+        }
+    }
     let files: Vec<ManifestFile> = []
     let local_claims = Claims { owners: Map.new<str, str>() }
     let unnameable: Vec<str> = []
@@ -1004,6 +1013,6 @@ priv fn discover_program(
         if unloaded.len() == 0u64 || unloaded[unloaded.len() - 1u64] != u { unloaded.push(u) }
     }
     local_walk_dirs.sort()
-    let program = PkgProgram { root: root_pkg, files, purpose, pkgs, dependencies, allow_ffi_test_deps, names, unnameable, walk_dirs, member_dirs: shape.dirs, wildcard_dirs: shape.wildcard_dirs, nested_manifests, unloaded, package_cache }
+    let program = PkgProgram { root: root_pkg, files, purpose, pkgs, dependencies, allow_ffi_test_deps, names, versions, unnameable, walk_dirs, member_dirs: shape.dirs, wildcard_dirs: shape.wildcard_dirs, nested_manifests, unloaded, package_cache }
     (program, lock, local_walk_dirs)
 }

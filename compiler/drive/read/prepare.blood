@@ -52,6 +52,57 @@ fn k2_read_cmd_ok(cmd: Command) -> bool {
     }
 }
 
+/// Completes a frozen `--read-only-store` preparation over an already-opened `owner` session and
+/// configured `request`, restoring `ImportSites` and recorded source digests when `restore_sites`
+/// is true. Shared by `qv2_prepare` and `k2_read_prepare_frozen`.
+priv enum K2FrozenPrepareError {
+    NoCatalog
+    MissingSites
+    PinFailed(blood.query.QueryFault)
+}
+
+priv fn k2_prepare_frozen_from_owner(
+    move owner: blood.store_v2.Session,
+    restore_sites: bool,
+    root: str,
+    branch: str,
+    lib: QueryStd,
+    move request: blood.query.QueryRequest,
+    pkg_versions: Map<str, str>,
+) -> (Qv2Prepared, blood.store_v2.Session) needs { std.os.Libc, std.sys.Fs } fails { K2FrozenPrepareError } {
+    let cur_pin = blood.query.CacheStamp.of(owner)
+    let .Some((catalog, catalog_slot)) = accepted_or_staged_catalog(
+        request.cache_dir, cur_pin, request, query_std_backing(lib),
+    ) else {
+        fail K2FrozenPrepareError.NoCatalog
+    }
+    let (sites, captured_paths, captured_digests): (ImportSites, Vec<str>, Vec<blood_core.ContentDigest>) = if restore_sites {
+        let .Some(restored) = k2_frozen_restore_sites(
+            request.cache_dir, cur_pin, request, catalog_slot, catalog.declarations.view_of(),
+        ) else {
+            fail K2FrozenPrepareError.MissingSites
+        }
+        restored
+    } else {
+        (ImportSites {}, [], [])
+    }
+    lib.attach_proof_dir(lib.pack_path(request.mode), mut request)
+    let ids = owner.clone()
+    let pin = try {
+        blood.query.PinnedCheckout.open(owner)?
+    } catch {
+        fault => fail K2FrozenPrepareError.PinFailed(fault)
+    }
+    (
+        Qv2Prepared {
+            pin, request, lib: lib.clone(), decls: catalog.declarations, sites,
+            root: root.clone(), branch: branch.clone(), captured_paths, captured_digests,
+            dirty: false, catalog_slot, pkg_versions: pkg_versions.clone(),
+        },
+        ids,
+    )
+}
+
 /// The `--read-only-store` read of `qv2_prepare`, step for step: the pinned head and its accepted
 /// (or matching staged) catalog, with no capture and no import. It also keeps a cursor at the pin's
 /// fence so a lazy open binds ids per touched row. Any refusal returns `None` for `qv2_prepare`.
@@ -72,12 +123,68 @@ fn k2_read_prepare_frozen(inv: CliInvocation, root: str, mut lib: QueryStd, iden
     if lib.paths.len() != 0 { request.upstream = .Some(lib.key) }
     request.scope = qv2_scope(inv.cmd, program, lib.packages, request.upstream)
     qv2_pkg_parameters(program.names, program.pkgs, lib.packages, mut request)
-    let (catalog, catalog_slot) = accepted_or_staged_catalog(
-        request.cache_dir, blood.query.CacheStamp.of(owner), request, query_std_backing(lib),
-    ) ?? return .None
-    let ids = owner.clone()
-    let pin = (try blood.query.PinnedCheckout.open(owner)).ok() ?? return .None
-    .Some((Qv2Prepared { pin, request, lib: lib.clone(), decls: catalog.declarations, sites: ImportSites {}, root: root.clone(), branch: inv.branch.clone(), captured_paths: [], captured_digests: [], dirty: false, catalog_slot }, ids))
+    (try k2_prepare_frozen_from_owner(move owner, false, root, inv.branch, lib, move request, program.versions)).ok()
+}
+
+/// Read-only restoration of `ImportSites` (item anchors, snippets, and expression source maps)
+/// and recorded per-file source digests from the pinned store's `sites`/`staged-sites` and
+/// `presentations-v2` cache. Fails closed (`.None`) whenever anchors or digests are missing or
+/// unreadable so `--read-only-store scip` never emits unanchored docs or skips drift verification.
+priv fn k2_frozen_restore_sites(
+    dir: str,
+    cur_pin: blood.query.CacheStamp,
+    request: blood.query.QueryRequest,
+    catalog_slot: CatalogSlot,
+    decls: [V2Decl],
+) -> Option<(ImportSites, Vec<str>, Vec<blood_core.ContentDigest>)> needs { std.sys.Fs } {
+    let cat_held: Option<(blood_core.ContentDigest, blood_core.ContentDigest)> = match catalog_slot {
+        .Accepted => match (try blood.query.read_index(dir, request.index)).ok() {
+            .Some(seal) if seal.pin == cur_pin => match (seal.catalog, seal.checkout) {
+                (.Some(cat), .Some(held)) => .Some((cat, held))
+                _ => .None
+            }
+            _ => .None
+        }
+        .Staged => match read_matching_staged_catalog(dir, cur_pin, request.ban, request.domains.check.space) {
+            .Some(staged) => match staged.origin {
+                .Disposable(held) => .Some((staged.catalog, held))
+                .PendingAccept => .None
+            }
+            .None => .None
+        }
+    }
+    let .Some((cat_key, held_checkout)) = cat_held else { return .None }
+    let .Some(state) = checkout_state(dir, catalog_slot, held_checkout, .Traps, false) else {
+        return .None
+    }
+    if state.observed.units.len() != state.observed.files.len() { return .None }
+    let n = state.observed.units.len()
+    let files_map = Map.with_capacity<str, blood_core.ContentDigest>(n)
+    let cap_paths: Vec<str> = Vec.with_capacity(n)
+    let cap_digests: Vec<blood_core.ContentDigest> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let p = state.observed.units[i].path
+        let dig = state.observed.files[i]
+        files_map.insert(p.clone(), dig)
+        cap_paths.push(p.clone())
+        cap_digests.push(dig)
+    }
+    let paths_set = Set.new<str>()
+    for d in decls {
+        if d.path.len() > 0u64
+            && !blood.pkg_root_holds(blood.host.EXTERNAL_PACKAGE_PREFIX, d.path)
+            && files_map.contains_str(d.path)
+        {
+            let _ = paths_set.insert_str_view(d.path)
+        }
+    }
+    let sites = ImportSites {}
+    if paths_set.len() > 0u64
+        && !checkout_text_load_paths(dir, state.observed.policy, cat_key, files_map, paths_set, mut sites)
+    {
+        return .None
+    }
+    .Some((sites, cap_paths, cap_digests))
 }
 
 /// The test planner's admission (`qv2_admit_checkout`) over the read's own request: an unchanged
@@ -102,7 +209,13 @@ fn k2_read_prepare_warm(inv: CliInvocation, root: str, mut lib: QueryStd, identi
         HostRefusal { .. } => Option<K2PreparedCheckout>.None
     }
     let _ = blood.drive_core.finish_span(mut prof, phase)
-    let K2PreparedCheckout { program, decls, sites, .. } = admitted ?? return .None
+    let K2PreparedCheckout { program, decls, sites, checkout_digests, .. } = admitted ?? return .None
+    let (captured_paths, captured_digests): (Vec<str>, Vec<blood_core.ContentDigest>) =
+        if checkout_digests.len() == program.files.len() {
+            ([f.path.clone() for f in program.files], checkout_digests)
+        } else {
+            ([], [])
+        }
     request.scope = qv2_scope(inv.cmd, program, lib.packages, request.upstream)
     let key = blood.query.close_target_key()
     let raw = request.parameters.get_cloned(key) ?? return .None
@@ -112,5 +225,5 @@ fn k2_read_prepare_warm(inv: CliInvocation, root: str, mut lib: QueryStd, identi
     lib.attach_proof_dir(lib.pack_path(request.mode), mut request)
     let ids = owner.clone()
     let pin = (try blood.query.PinnedCheckout.open(owner)).ok() ?? return .None
-    .Some((Qv2Prepared { pin, request, lib: lib.clone(), decls, sites, root: root.clone(), branch: inv.branch.clone(), captured_paths: [], captured_digests: [], dirty: false }, ids))
+    .Some((Qv2Prepared { pin, request, lib: lib.clone(), decls, sites, root: root.clone(), branch: inv.branch.clone(), captured_paths, captured_digests, dirty: false, pkg_versions: program.versions }, ids))
 }

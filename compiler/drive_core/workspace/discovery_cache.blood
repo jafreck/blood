@@ -38,7 +38,7 @@ priv const PROBE_SLACK_NS: i64 = 20000000i64
 priv const PROBE_NANOS_PER_SEC: i64 = 1000000000i64
 
 /// The evidence payload's own version: an older or newer spelling is a miss, never a guess.
-priv const PROBE_VERSION: u8 = 36
+priv const PROBE_VERSION: u8 = 37
 
 /// Reusable directory-stream buffer size shared by the entry walk and `DirCursor.next`.
 priv const PROBE_DENT_BUF_CAP: u64 = 8192u64
@@ -96,6 +96,8 @@ priv struct ProbeEvidence {
     priv allow_ffi_test_deps: Vec<(blood.PackageId, blood.PackageId)>
     /// Manifest names in package order, independent of map iteration order.
     priv pkg_names: Vec<str>
+    /// Manifest versions in package order (empty string when unset).
+    priv pkg_versions: Vec<str>
     priv unnameable: Vec<str>
     priv walk_dirs: Vec<str>
     priv member_dirs: Vec<str>
@@ -693,13 +695,16 @@ priv fn probe_capture(mut disk: Disk, clean: str, program: PkgProgram, manifest:
     for name in ["workspace.blood", "package.blood", "package.lock"] { let _ = wanted.insert_str_view(name) }
     let ext_root_set = Set.new<str>()
     let pkg_names = Vec.with_capacity<str>(program.pkgs.len())
+    let pkg_versions = Vec.with_capacity<str>(program.pkgs.len())
     for p in program.pkgs {
         if p.is_external {
             let .Some(ext_root) = probe_external_of(p.root) else { return .Some([]) }
             if !ext_root_set.insert(move ext_root) { return .Some([]) }
         }
         let .Some(name) = program.names.get_cloned(p.id) else { return .Some([]) }
+        let ver = program.versions.get_cloned_str(name) ?? ""
         pkg_names.push(move name)
+        pkg_versions.push(move ver)
     }
     for dir in program.member_dirs {
         if pkg_at_root(dir) { continue }
@@ -756,7 +761,7 @@ priv fn probe_capture(mut disk: Disk, clean: str, program: PkgProgram, manifest:
     }
     let ev = ProbeEvidence {
         version: PROBE_VERSION, purpose: program.purpose, manifest, files: program.files.clone(),
-        pkgs: program.pkgs.clone(), dependencies: program.dependencies.clone(), allow_ffi_test_deps: program.allow_ffi_test_deps.clone(), pkg_names, unnameable: program.unnameable.clone(),
+        pkgs: program.pkgs.clone(), dependencies: program.dependencies.clone(), allow_ffi_test_deps: program.allow_ffi_test_deps.clone(), pkg_names, pkg_versions, unnameable: program.unnameable.clone(),
         walk_dirs: program.walk_dirs.clone(), member_dirs: program.member_dirs.clone(), wildcard_dirs: program.wildcard_dirs.clone(),
         nested_manifests: program.nested_manifests.clone(),
         unloaded: program.unloaded.clone(),
@@ -859,7 +864,7 @@ priv fn probe_evidence_ok(ev: ProbeEvidence) -> bool {
     for name in ["workspace.blood", "package.blood", "package.lock"] {
         if !required.contains(name) { return false }
     }
-    if ev.pkg_names.len() != ev.pkgs.len() { return false }
+    if ev.pkg_names.len() != ev.pkgs.len() || ev.pkg_versions.len() != ev.pkgs.len() { return false }
     for dir in ev.member_dirs {
         if pkg_at_root(dir) { continue }
         if pkg_member_cache(dir) || !held.contains(dir) || !required.contains(probe_join(dir, "package.blood")) { return false }
@@ -983,7 +988,13 @@ priv fn probe_revalidate(mut disk: Disk, clean: str, move ev: ProbeEvidence, cut
 /// Restore the package names by id. A hit never opens the root manifest.
 priv fn probe_program(move ev: ProbeEvidence) -> PkgProgram {
     let names = Map.with_capacity<blood.PackageId, str>(ev.pkgs.len())
-    for i in 0..ev.pkgs.len() { names.insert(ev.pkgs[i].id, ev.pkg_names[i].clone()) }
+    let versions = Map.with_capacity<str, str>(ev.pkgs.len())
+    for i in 0..ev.pkgs.len() {
+        names.insert(ev.pkgs[i].id, ev.pkg_names[i].clone())
+        if ev.pkg_names[i].len() > 0u64 && ev.pkg_versions[i].len() > 0u64 {
+            versions.insert(ev.pkg_names[i].clone(), ev.pkg_versions[i].clone())
+        }
+    }
     let package_cache: Option<str> = if ev.pkg_cache == "" { .None } else { .Some(ev.pkg_cache) }
-    PkgProgram { root: .None, files: ev.files, purpose: ev.purpose, pkgs: ev.pkgs, dependencies: ev.dependencies, allow_ffi_test_deps: ev.allow_ffi_test_deps, names, unnameable: ev.unnameable, walk_dirs: ev.walk_dirs, member_dirs: ev.member_dirs, wildcard_dirs: ev.wildcard_dirs, nested_manifests: ev.nested_manifests, unloaded: ev.unloaded, package_cache }
+    PkgProgram { root: .None, files: ev.files, purpose: ev.purpose, pkgs: ev.pkgs, dependencies: ev.dependencies, allow_ffi_test_deps: ev.allow_ffi_test_deps, names, versions, unnameable: ev.unnameable, walk_dirs: ev.walk_dirs, member_dirs: ev.member_dirs, wildcard_dirs: ev.wildcard_dirs, nested_manifests: ev.nested_manifests, unloaded: ev.unloaded, package_cache }
 }

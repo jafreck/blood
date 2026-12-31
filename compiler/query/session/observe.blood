@@ -23,6 +23,13 @@ pub fn PinnedCheckout.open(move owner: blood.store_v2.Session) -> PinnedCheckout
     PinnedCheckout { owner, stamp: blood.query.CacheStamp.of(owner) }
 }
 
+/// Opens a read-only `QuerySession` at this pin's exact store session (including any staged
+/// checkout) without mutating the store.
+pub fn PinnedCheckout.inspect(p: PinnedCheckout, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+    if !pinned_live(p) { fail QueryFault.Source(.Superseded) }
+    QuerySession.inspect(p.owner.clone(), request)?
+}
+
 pub fn PinnedCheckout.stamp(p: PinnedCheckout) -> blood.query.CacheStamp { p.stamp }
 
 /// The admitted catalog at this pin. Admission is an index read, never a producer.

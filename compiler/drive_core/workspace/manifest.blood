@@ -426,6 +426,8 @@ pub struct PkgProgram {
     pub allow_ffi_test_deps: Vec<(blood.PackageId, blood.PackageId)> = []
     /// A manifest's package name can differ from its source directory.
     names: Map<blood.PackageId, str> = Map.new()
+    /// Discovered package manifest versions keyed by package name.
+    pub versions: Map<str, str> = Map.new()
     unnameable: Vec<str> = []
     /// Includes empty directories, which cannot be recovered from selected files.
     walk_dirs: Vec<str> = []
