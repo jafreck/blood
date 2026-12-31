@@ -1,0 +1,633 @@
+/// Test-only SCIP semantic/grammar invariant verifier and `protoc` outside judge.
+namespace blood.scip
+
+/// In-memory `scip.Index` container used by tests to verify semantic invariants directly alongside
+/// `protoc --decode=scip.Index` wire verification.
+@derive(Eq, Show)
+pub struct Index {
+    pub metadata: Option<Metadata> = .None
+    pub documents: Vec<Document> = []
+    pub external_symbols: Vec<SymbolInformation> = []
+}
+
+/// Builds a single-line half-open `Range` for tests.
+pub fn Range.single(line: i32, start_char: i32, end_char: i32) -> Range {
+    Range { start_line: line, start_char, end_line: line, end_char }
+}
+
+/// Builds a multi-line half-open `Range` for tests.
+pub fn Range.multi(start_line: i32, start_char: i32, end_line: i32, end_char: i32) -> Range {
+    Range { start_line, start_char, end_line, end_char }
+}
+
+priv fn range_is_valid(r: Range) -> bool {
+    if r.start_line < 0i32 || r.start_char < 0i32 || r.end_line < 0i32 || r.end_char < 0i32 {
+        return false
+    }
+    if r.start_line > r.end_line { return false }
+    if r.start_line == r.end_line && r.start_char > r.end_char { return false }
+    true
+}
+
+priv fn is_local_symbol(sym: str) -> bool {
+    sym.starts_with("local ") && sym.len() > 6u64
+}
+
+priv fn scan_space_escaped(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    if i >= n { return .None }
+    while i < n {
+        if s.byte(i) == ' ' {
+            if i + 1u64 < n && s.byte(i + 1u64) == ' ' {
+                i += 2u64
+                continue
+            }
+            if i == start { return .None }
+            return .Some(i + 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_identifier(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos >= n { return .None }
+    if s.byte(pos) == '`' {
+        let i = pos + 1u64
+        let saw_non_simple = false
+        let saw_any = false
+        while i < n {
+            let b = s.byte(i)
+            if b == '`' {
+                if i + 1u64 < n && s.byte(i + 1u64) == '`' {
+                    saw_non_simple = true
+                    saw_any = true
+                    i += 2u64
+                    continue
+                }
+                if !saw_any || !saw_non_simple { return .None }
+                return .Some(i + 1u64)
+            }
+            if !is_simple_ident_byte(b) { saw_non_simple = true }
+            saw_any = true
+            i += 1u64
+        }
+        return .None
+    }
+    let i = pos
+    while i < n && is_simple_ident_byte(s.byte(i)) {
+        i += 1u64
+    }
+    if i == pos { .None } else { .Some(i) }
+}
+
+/// Validates a SCIP `<symbol>` string against the exact grammar in `compiler/scip/scip.proto`.
+pub fn validate_symbol(sym: str) -> bool {
+    let n = sym.len()
+    if n == 0u64 { return false }
+    if sym.starts_with("local ") {
+        return is_simple_ident(sym[6u64..n])
+    }
+    if sym.starts_with("local") { return false }
+    let .Some(p1) = scan_space_escaped(sym, 0u64) else { return false }
+    let .Some(p2) = scan_space_escaped(sym, p1) else { return false }
+    let .Some(p3) = scan_space_escaped(sym, p2) else { return false }
+    let .Some(p4) = scan_space_escaped(sym, p3) else { return false }
+    let i = p4
+    if i >= n { return false }
+    let count: u64 = 0u64
+    while i < n {
+        let b = sym.byte(i)
+        if b == '[' {
+            let .Some(end_id) = scan_identifier(sym, i + 1u64) else { return false }
+            if end_id >= n || sym.byte(end_id) != ']' { return false }
+            i = end_id + 1u64
+        } else if b == '(' {
+            let .Some(end_id) = scan_identifier(sym, i + 1u64) else { return false }
+            if end_id >= n || sym.byte(end_id) != ')' { return false }
+            i = end_id + 1u64
+        } else {
+            let .Some(end_id) = scan_identifier(sym, i) else { return false }
+            if end_id >= n { return false }
+            let suf = sym.byte(end_id)
+            if suf == '/' || suf == '#' || suf == '.' || suf == ':' || suf == '!' {
+                i = end_id + 1u64
+            } else if suf == '(' {
+                let d = end_id + 1u64
+                while d < n && is_simple_ident_byte(sym.byte(d)) { d += 1u64 }
+                if d + 1u64 >= n || sym.byte(d) != ')' || sym.byte(d + 1u64) != '.' { return false }
+                i = d + 2u64
+            } else {
+                return false
+            }
+        }
+        count += 1u64
+    }
+    count > 0u64
+}
+
+/// One SCIP invariant violation found by `verify_index`.
+@derive(Eq, Show)
+pub struct VerifyIssue {
+    pub path: str = ""
+    pub message: str
+}
+
+priv fn push_issue(mut issues: Vec<VerifyIssue>, path: str, message: str) {
+    issues.push(VerifyIssue { path: path.clone(), message: message.clone() })
+}
+
+/// Validates semantic and structural SCIP invariants on an `Index`: metadata presence, canonical
+/// unique POSIX relative paths, valid symbol grammar, sorted non-overlapping occurrence ranges,
+/// enclosing-range containment, defined document-local symbols, and global `enclosing_symbol` rules.
+pub fn verify_index(idx: Index) -> Vec<VerifyIssue> {
+    let issues: Vec<VerifyIssue> = []
+    match idx.metadata {
+        .None => push_issue(mut issues, "", "Index.metadata must be present")
+        .Some(meta) => {
+            if meta.project_root.len() == 0u64 {
+                push_issue(mut issues, "", "Metadata.project_root must not be empty")
+            }
+            match meta.tool_info {
+                .None => push_issue(mut issues, "", "Metadata.tool_info must be present")
+                .Some(ti) => if ti.name.len() == 0u64 {
+                    push_issue(mut issues, "", "Metadata.tool_info.name must not be empty")
+                }
+            }
+            if meta.text_document_encoding is .Unspecified {
+                push_issue(mut issues, "", "Metadata.text_document_encoding must be set")
+            }
+        }
+    }
+
+    let seen_paths = Set.new<str>()
+    for doc in idx.documents {
+        let p = doc.relative_path
+        if !is_canonical_relative_path(p) {
+            push_issue(mut issues, p, "Document.relative_path is not canonical POSIX relative: '$p'")
+        }
+        if !seen_paths.insert_str_view(p) {
+            push_issue(mut issues, p, "duplicate Document.relative_path: '$p'")
+        }
+        if doc.position_encoding is .Unspecified {
+            push_issue(mut issues, p, "Document.position_encoding must not be Unspecified")
+        }
+
+        let seen_syms = Set.new<str>()
+        for sym in doc.symbols {
+            if !validate_symbol(sym.symbol) {
+                push_issue(mut issues, p, "invalid SymbolInformation.symbol grammar: '${sym.symbol}'")
+            }
+            if !seen_syms.insert_str_view(sym.symbol) {
+                push_issue(mut issues, p, "duplicate SymbolInformation.symbol in document: '${sym.symbol}'")
+            }
+            if sym.enclosing_symbol.len() > 0u64 {
+                if !is_local_symbol(sym.symbol) {
+                    push_issue(mut issues, p, "global symbol must not set enclosing_symbol: '${sym.symbol}'")
+                } else if !validate_symbol(sym.enclosing_symbol) {
+                    push_issue(mut issues, p, "invalid enclosing_symbol grammar: '${sym.enclosing_symbol}'")
+                }
+            }
+            for rel in sym.relationships {
+                if !validate_symbol(rel.symbol) {
+                    push_issue(mut issues, p, "invalid Relationship.symbol grammar: '${rel.symbol}'")
+                }
+            }
+        }
+
+        let defined_locals = Set.new<str>()
+        let referenced_locals: Vec<str> = []
+        let has_prev = false
+        let prev_range = Range {}
+        let prev_symbol: str = ""
+        for occ in doc.occurrences {
+            let r = occ.range
+            if !range_is_valid(r) {
+                push_issue(mut issues, p, "invalid/inverted Occurrence.range")
+            }
+            if has_prev {
+                let ord = compare_ranges(prev_range, r)
+                if ord is Ordering.Greater {
+                    push_issue(mut issues, p, "Document.occurrences are not sorted by range")
+                } else if ord is Ordering.Equal && prev_symbol != occ.symbol {
+                    push_issue(mut issues, p, "conflicting symbols at identical range: '$prev_symbol' vs '${occ.symbol}'")
+                } else if prev_range.overlaps(r) && prev_symbol != occ.symbol {
+                    push_issue(mut issues, p, "overlapping occurrences for distinct symbols: '$prev_symbol' vs '${occ.symbol}'")
+                }
+            }
+            has_prev = true
+            prev_range = r
+            prev_symbol = occ.symbol.clone()
+            if occ.enclosing_range is .Some(er) {
+                if !range_is_valid(er) {
+                    push_issue(mut issues, p, "invalid/inverted Occurrence.enclosing_range")
+                } else if !er.encloses(r) {
+                    push_issue(mut issues, p, "Occurrence.enclosing_range does not enclose Occurrence.range")
+                }
+            }
+            if occ.symbol.len() > 0u64 {
+                if !validate_symbol(occ.symbol) {
+                    push_issue(mut issues, p, "invalid Occurrence.symbol grammar: '${occ.symbol}'")
+                }
+                if is_local_symbol(occ.symbol) {
+                    if (occ.symbol_roles & ROLE_DEFINITION) != 0i32 {
+                        let _ = defined_locals.insert_str_view(occ.symbol)
+                    } else {
+                        referenced_locals.push(occ.symbol.clone())
+                    }
+                }
+            }
+        }
+        for loc in referenced_locals {
+            if !defined_locals.contains_str(loc) {
+                push_issue(mut issues, p, "local symbol referenced without definition in document: '$loc'")
+            }
+        }
+    }
+
+    let seen_ext = Set.new<str>()
+    for ext in idx.external_symbols {
+        if !validate_symbol(ext.symbol) {
+            push_issue(mut issues, "", "invalid external_symbols symbol grammar: '${ext.symbol}'")
+        }
+        if is_local_symbol(ext.symbol) {
+            push_issue(mut issues, "", "external_symbols must not contain local symbol: '${ext.symbol}'")
+        }
+        if ext.enclosing_symbol.len() > 0u64 {
+            push_issue(mut issues, "", "external symbol must not set enclosing_symbol: '${ext.symbol}'")
+        }
+        if !seen_ext.insert_str_view(ext.symbol) {
+            push_issue(mut issues, "", "duplicate external_symbols entry: '${ext.symbol}'")
+        }
+    }
+
+    issues
+}
+
+/// Outside-judge verification against `protoc --decode=scip.Index` using `compiler/scip/scip.proto`.
+/// Returns `.None` when `protoc` is not installed on the host; returns `.Some(.Ok(textproto))`
+/// when `protoc` decodes `data` cleanly, or `.Some(.Err(stderr))` on schema/wire mismatch.
+pub fn protoc_decode_index(data: [u8], proto_dir: str = "compiler/scip") -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Process } {
+    let proto_file = "$proto_dir/scip.proto"
+    let exists = std.sys.Fs.exists(proto_file) catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let cmd = std.sys.command("protoc")
+    std.sys.arg(mut cmd, "--decode=scip.Index")
+    std.sys.arg(mut cmd, "-I")
+    std.sys.arg(mut cmd, proto_dir)
+    std.sys.arg(mut cmd, proto_file)
+    let child_res: Result<std.sys.PipeChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        e => .Err(e)
+    }
+    let child = match move child_res {
+        .Ok(c) => move c
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is std.sys.IoKind.NotFound | std.sys.IoKind.Denied { return .None }
+            return .Some(.Err("failed to spawn protoc ($kind)"))
+        }
+    }
+    let write_err: Option<str> = try {
+        std.sys.PipeChild.write_all(mut child, data)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("failed writing bytes to protoc ($kind)")
+    }
+    if write_err is .Some(msg) {
+        std.sys.PipeChild.abort(move child)
+        return .Some(.Err(msg))
+    }
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try {
+        .Ok(std.sys.PipeChild.close(move child)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move out_res {
+        .Ok(out) => match out.status {
+            std.sys.Exit.Code { code: 0u8 } => .Some(.Ok(out.stdout))
+            _ => .Some(.Err(out.stderr))
+        }
+        .Err(std.sys.IoError { kind, .. }) => .Some(.Err("protoc close failed ($kind)"))
+    }
+}
+
+/// Test-only minimal protobuf wire decoder for the emitted `scip.Index` subset.
+/// Enables end-to-end tests to invoke the real streaming CLI driver (`qv2_read_run`) and verify
+/// semantic invariants directly on the on-disk `.scip` bytes alongside `protoc_decode_index`.
+priv fn read_varint(buf: [u8], mut pos: u64) -> Option<u64> {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    while pos < buf.len && shift < 64u64 {
+        let b = buf[pos]
+        pos += 1u64
+        acc = acc | ((b & 127u8).to_u64() << shift)
+        if (b & 128u8) == 0u8 { return .Some(acc) }
+        shift += 7u64
+    }
+    .None
+}
+
+priv fn read_bytes_slice(buf: [u8], mut pos: u64) -> Option<[u8]> from { buf } {
+    let len = read_varint(buf, mut pos) ?? return .None
+    if len > buf.len - pos { return .None }
+    let start = pos
+    pos += len
+    .Some(buf[start..pos])
+}
+
+priv fn read_str_field(buf: [u8], mut pos: u64) -> Option<str> {
+    let sl = read_bytes_slice(buf, mut pos) ?? return .None
+    (try std.text.from_utf8_slice(sl)).ok()
+}
+
+priv fn skip_wire_field(buf: [u8], mut pos: u64, wt: u64) -> bool {
+    match wt {
+        0u64 => read_varint(buf, mut pos) is .Some(_)
+        1u64 => if buf.len - pos >= 8u64 { pos += 8u64; true } else { false }
+        2u64 => read_bytes_slice(buf, mut pos) is .Some(_)
+        5u64 => if buf.len - pos >= 4u64 { pos += 4u64; true } else { false }
+        _ => false
+    }
+}
+
+priv fn symbol_kind_from_i32(v: i32) -> SymbolKind {
+    match v {
+        7i32 => .Class
+        8i32 => .Constant
+        11i32 => .Enum
+        12i32 => .EnumMember
+        15i32 => .Field
+        17i32 => .Function
+        21i32 => .Interface
+        26i32 => .Method
+        33i32 => .Object
+        37i32 => .Parameter
+        44i32 => .SelfParameter
+        49i32 => .Struct
+        53i32 => .Trait
+        55i32 => .TypeAlias
+        58i32 => .TypeParameter
+        61i32 => .Variable
+        67i32 => .MethodSpecification
+        70i32 => .TraitMethod
+        80i32 => .StaticMethod
+        _ => .Unspecified
+    }
+}
+
+priv fn syntax_kind_from_i32(v: i32) -> SyntaxKind {
+    match v {
+        4i32 => .Keyword
+        6i32 => .Identifier
+        9i32 => .IdentifierConstant
+        11i32 => .IdentifierParameter
+        12i32 => .IdentifierLocal
+        14i32 => .IdentifierNamespace
+        15i32 => .IdentifierFunction
+        16i32 => .IdentifierFunctionDefinition
+        19i32 => .IdentifierType
+        _ => .Unspecified
+    }
+}
+
+priv fn decode_single_range(buf: [u8]) -> Option<Range> {
+    let r = Range {}
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        if wt == 0u64 {
+            let v = (read_varint(buf, mut pos) ?? return .None).to_i64().to_i32()
+            match field {
+                1u64 => { r.start_line = v; r.end_line = v }
+                2u64 => { r.start_char = v }
+                3u64 => { r.end_char = v }
+                _ => ()
+            }
+        } else if !skip_wire_field(buf, mut pos, wt) { return .None }
+    }
+    .Some(r)
+}
+
+priv fn decode_multi_range(buf: [u8]) -> Option<Range> {
+    let r = Range {}
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        if wt == 0u64 {
+            let v = (read_varint(buf, mut pos) ?? return .None).to_i64().to_i32()
+            match field {
+                1u64 => { r.start_line = v }
+                2u64 => { r.start_char = v }
+                3u64 => { r.end_line = v }
+                4u64 => { r.end_char = v }
+                _ => ()
+            }
+        } else if !skip_wire_field(buf, mut pos, wt) { return .None }
+    }
+    .Some(r)
+}
+
+priv fn decode_tool_info(buf: [u8]) -> Option<ToolInfo> {
+    let ti = ToolInfo {}
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        if wt == 2u64 {
+            match field {
+                1u64 => { ti.name = read_str_field(buf, mut pos) ?? return .None }
+                2u64 => { ti.version = read_str_field(buf, mut pos) ?? return .None }
+                3u64 => { ti.arguments.push(read_str_field(buf, mut pos) ?? return .None) }
+                _ => if !skip_wire_field(buf, mut pos, wt) { return .None }
+            }
+        } else if !skip_wire_field(buf, mut pos, wt) { return .None }
+    }
+    .Some(ti)
+}
+
+priv fn decode_metadata(buf: [u8]) -> Option<Metadata> {
+    let meta = Metadata { text_document_encoding: .Unspecified }
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        match (field, wt) {
+            (2u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                meta.tool_info = .Some(decode_tool_info(sl) ?? return .None)
+            }
+            (3u64, 2u64) => { meta.project_root = read_str_field(buf, mut pos) ?? return .None }
+            (4u64, 0u64) => {
+                let v = (read_varint(buf, mut pos) ?? return .None).to_i64().to_i32()
+                meta.text_document_encoding = if v == 1i32 { .Utf8 } else { .Unspecified }
+            }
+            _ => if !skip_wire_field(buf, mut pos, wt) { return .None }
+        }
+    }
+    .Some(meta)
+}
+
+priv fn decode_relationship(buf: [u8]) -> Option<Relationship> {
+    let rel = Relationship {}
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        match (field, wt) {
+            (1u64, 2u64) => { rel.symbol = read_str_field(buf, mut pos) ?? return .None }
+            (2u64, 0u64) => { rel.is_reference = (read_varint(buf, mut pos) ?? return .None) != 0u64 }
+            (3u64, 0u64) => { rel.is_implementation = (read_varint(buf, mut pos) ?? return .None) != 0u64 }
+            (4u64, 0u64) => { rel.is_type_definition = (read_varint(buf, mut pos) ?? return .None) != 0u64 }
+            _ => if !skip_wire_field(buf, mut pos, wt) { return .None }
+        }
+    }
+    .Some(rel)
+}
+
+priv fn decode_signature(buf: [u8]) -> Option<Signature> {
+    let sig = Signature {}
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        match (field, wt) {
+            (4u64, 2u64) => { sig.language = read_str_field(buf, mut pos) ?? return .None }
+            (5u64, 2u64) => { sig.text = read_str_field(buf, mut pos) ?? return .None }
+            _ => if !skip_wire_field(buf, mut pos, wt) { return .None }
+        }
+    }
+    .Some(sig)
+}
+
+priv fn decode_symbol_info(buf: [u8]) -> Option<SymbolInformation> {
+    let sym = SymbolInformation {}
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        match (field, wt) {
+            (1u64, 2u64) => { sym.symbol = read_str_field(buf, mut pos) ?? return .None }
+            (3u64, 2u64) => { sym.documentation.push(read_str_field(buf, mut pos) ?? return .None) }
+            (4u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                sym.relationships.push(decode_relationship(sl) ?? return .None)
+            }
+            (5u64, 0u64) => {
+                let v = (read_varint(buf, mut pos) ?? return .None).to_i64().to_i32()
+                sym.kind = symbol_kind_from_i32(v)
+            }
+            (6u64, 2u64) => { sym.display_name = read_str_field(buf, mut pos) ?? return .None }
+            (7u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                sym.signature_documentation = .Some(decode_signature(sl) ?? return .None)
+            }
+            (8u64, 2u64) => { sym.enclosing_symbol = read_str_field(buf, mut pos) ?? return .None }
+            _ => if !skip_wire_field(buf, mut pos, wt) { return .None }
+        }
+    }
+    .Some(sym)
+}
+
+priv fn decode_occurrence(buf: [u8]) -> Option<Occurrence> {
+    let occ = Occurrence {}
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        match (field, wt) {
+            (2u64, 2u64) => { occ.symbol = read_str_field(buf, mut pos) ?? return .None }
+            (3u64, 0u64) => { occ.symbol_roles = (read_varint(buf, mut pos) ?? return .None).to_i64().to_i32() }
+            (5u64, 0u64) => {
+                let v = (read_varint(buf, mut pos) ?? return .None).to_i64().to_i32()
+                occ.syntax_kind = syntax_kind_from_i32(v)
+            }
+            (8u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                occ.range = decode_single_range(sl) ?? return .None
+            }
+            (9u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                occ.range = decode_multi_range(sl) ?? return .None
+            }
+            (10u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                occ.enclosing_range = .Some(decode_single_range(sl) ?? return .None)
+            }
+            (11u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                occ.enclosing_range = .Some(decode_multi_range(sl) ?? return .None)
+            }
+            _ => if !skip_wire_field(buf, mut pos, wt) { return .None }
+        }
+    }
+    .Some(occ)
+}
+
+priv fn decode_document(buf: [u8]) -> Option<Document> {
+    let doc = Document { position_encoding: .Unspecified }
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        match (field, wt) {
+            (1u64, 2u64) => { doc.relative_path = read_str_field(buf, mut pos) ?? return .None }
+            (2u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                doc.occurrences.push(decode_occurrence(sl) ?? return .None)
+            }
+            (3u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                doc.symbols.push(decode_symbol_info(sl) ?? return .None)
+            }
+            (4u64, 2u64) => { doc.language = read_str_field(buf, mut pos) ?? return .None }
+            (5u64, 2u64) => { doc.text = read_str_field(buf, mut pos) ?? return .None }
+            (6u64, 0u64) => {
+                let v = (read_varint(buf, mut pos) ?? return .None).to_i64().to_i32()
+                doc.position_encoding = if v == 1i32 { .Utf8CodeUnitOffsetFromLineStart } else { .Unspecified }
+            }
+            _ => if !skip_wire_field(buf, mut pos, wt) { return .None }
+        }
+    }
+    .Some(doc)
+}
+
+/// Decodes a `scip.Index` wire payload (test-only) so e2e tests assert on real serialized bytes.
+pub fn decode_index(buf: [u8]) -> Option<Index> {
+    let idx = Index {}
+    let pos: u64 = 0u64
+    while pos < buf.len {
+        let tag = read_varint(buf, mut pos) ?? return .None
+        let field = tag >> 3u64
+        let wt = tag & 7u64
+        match (field, wt) {
+            (1u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                idx.metadata = .Some(decode_metadata(sl) ?? return .None)
+            }
+            (2u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                idx.documents.push(decode_document(sl) ?? return .None)
+            }
+            (3u64, 2u64) => {
+                let sl = read_bytes_slice(buf, mut pos) ?? return .None
+                idx.external_symbols.push(decode_symbol_info(sl) ?? return .None)
+            }
+            _ => if !skip_wire_field(buf, mut pos, wt) { return .None }
+        }
+    }
+    .Some(idx)
+}

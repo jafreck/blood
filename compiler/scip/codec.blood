@@ -1,0 +1,210 @@
+/// Single-pass Protobuf wire encoder for streaming `scip.Index` output.
+///
+/// Encodes directly against the field numbers in `compiler/scip/scip.proto` using reusable scratch
+/// buffers (keeping `pkg/proto` out of the compiler bootstrap closure and avoiding duplicate
+/// size-calculation mirrors).
+namespace blood.scip
+
+priv fn push_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 128u64 {
+        out.push_byte(((x & 127u64) | 128u64).to_u8())
+        x = x >> 7u64
+    }
+    out.push_byte(x.to_u8())
+}
+
+priv fn tag_varint(field: u64) -> u64 { field << 3u64 }
+priv fn tag_bytes(field: u64) -> u64 { (field << 3u64) | 2u64 }
+
+priv fn push_i32_field(mut out: std.bytes.Bytes, field: u64, v: i32) {
+    if v == 0i32 { return }
+    push_varint(mut out, tag_varint(field))
+    push_varint(mut out, v.to_i64().to_u64())
+}
+
+priv fn push_bool_field(mut out: std.bytes.Bytes, field: u64, v: bool) {
+    if !v { return }
+    push_varint(mut out, tag_varint(field))
+    out.push_byte(1u8)
+}
+
+priv fn push_str_field(mut out: std.bytes.Bytes, field: u64, s: str) {
+    let n = s.len()
+    if n == 0u64 { return }
+    push_varint(mut out, tag_bytes(field))
+    push_varint(mut out, n)
+    out.push_str(s)
+}
+
+priv fn push_repeated_str_field(mut out: std.bytes.Bytes, field: u64, s: str) {
+    let n = s.len()
+    push_varint(mut out, tag_bytes(field))
+    push_varint(mut out, n)
+    out.push_str(s)
+}
+
+priv fn push_submessage(mut out: std.bytes.Bytes, field: u64, payload: [u8]) {
+    push_varint(mut out, tag_bytes(field))
+    push_varint(mut out, payload.len)
+    out.push_bytes(payload)
+}
+
+priv fn push_range_field(
+    mut out: std.bytes.Bytes,
+    mut leaf: std.bytes.Bytes,
+    single_field: u64,
+    multi_field: u64,
+    r: Range,
+) {
+    leaf.clear()
+    if r.is_single_line() {
+        push_i32_field(mut leaf, 1u64, r.start_line)
+        push_i32_field(mut leaf, 2u64, r.start_char)
+        push_i32_field(mut leaf, 3u64, r.end_char)
+        push_submessage(mut out, single_field, leaf.view_of())
+    } else {
+        push_i32_field(mut leaf, 1u64, r.start_line)
+        push_i32_field(mut leaf, 2u64, r.start_char)
+        push_i32_field(mut leaf, 3u64, r.end_line)
+        push_i32_field(mut leaf, 4u64, r.end_char)
+        push_submessage(mut out, multi_field, leaf.view_of())
+    }
+}
+
+priv fn push_tool_info(mut out: std.bytes.Bytes, ti: ToolInfo) {
+    push_str_field(mut out, 1u64, ti.name)
+    push_str_field(mut out, 2u64, ti.version)
+    for a in ti.arguments {
+        push_repeated_str_field(mut out, 3u64, a)
+    }
+}
+
+priv fn push_metadata(mut out: std.bytes.Bytes, mut sub: std.bytes.Bytes, meta: Metadata) {
+    if meta.tool_info is .Some(ti) {
+        sub.clear()
+        push_tool_info(mut sub, ti)
+        push_submessage(mut out, 2u64, sub.view_of())
+    }
+    push_str_field(mut out, 3u64, meta.project_root)
+    push_i32_field(mut out, 4u64, text_encoding_to_i32(meta.text_document_encoding))
+}
+
+priv fn push_relationship(mut out: std.bytes.Bytes, rel: Relationship) {
+    push_str_field(mut out, 1u64, rel.symbol)
+    push_bool_field(mut out, 2u64, rel.is_reference)
+    push_bool_field(mut out, 3u64, rel.is_implementation)
+    push_bool_field(mut out, 4u64, rel.is_type_definition)
+}
+
+priv fn push_signature(mut out: std.bytes.Bytes, sig: Signature) {
+    push_str_field(mut out, 4u64, sig.language)
+    push_str_field(mut out, 5u64, sig.text)
+}
+
+priv fn push_symbol_info(mut out: std.bytes.Bytes, mut leaf: std.bytes.Bytes, sym: SymbolInformation) {
+    push_str_field(mut out, 1u64, sym.symbol)
+    for d in sym.documentation {
+        push_repeated_str_field(mut out, 3u64, d)
+    }
+    for r in sym.relationships {
+        leaf.clear()
+        push_relationship(mut leaf, r)
+        push_submessage(mut out, 4u64, leaf.view_of())
+    }
+    push_i32_field(mut out, 5u64, symbol_kind_to_i32(sym.kind))
+    push_str_field(mut out, 6u64, sym.display_name)
+    if sym.signature_documentation is .Some(sig) {
+        leaf.clear()
+        push_signature(mut leaf, sig)
+        push_submessage(mut out, 7u64, leaf.view_of())
+    }
+    push_str_field(mut out, 8u64, sym.enclosing_symbol)
+}
+
+priv fn push_occurrence(mut out: std.bytes.Bytes, mut leaf: std.bytes.Bytes, occ: Occurrence) {
+    push_range_field(mut out, mut leaf, 8u64, 9u64, occ.range)
+    push_str_field(mut out, 2u64, occ.symbol)
+    push_i32_field(mut out, 3u64, occ.symbol_roles)
+    push_i32_field(mut out, 5u64, syntax_kind_to_i32(occ.syntax_kind))
+    if occ.enclosing_range is .Some(er) {
+        push_range_field(mut out, mut leaf, 10u64, 11u64, er)
+    }
+}
+
+/// Encodes one `scip.Document` message in a single pass using reusable scratch buffers.
+pub fn encode_document(doc: Document) -> Vec<u8> {
+    let est = doc.relative_path.len() + doc.text.len() + doc.occurrences.len() * 48u64 + doc.symbols.len() * 64u64 + 64u64
+    let out = std.bytes.Bytes.with_capacity(est)
+    let item_buf = std.bytes.Bytes.with_capacity(128u64)
+    let leaf_buf = std.bytes.Bytes.with_capacity(64u64)
+    push_str_field(mut out, 1u64, doc.relative_path)
+    for o in doc.occurrences {
+        item_buf.clear()
+        push_occurrence(mut item_buf, mut leaf_buf, o)
+        push_submessage(mut out, 2u64, item_buf.view_of())
+    }
+    for s in doc.symbols {
+        item_buf.clear()
+        push_symbol_info(mut item_buf, mut leaf_buf, s)
+        push_submessage(mut out, 3u64, item_buf.view_of())
+    }
+    push_str_field(mut out, 4u64, doc.language)
+    push_str_field(mut out, 5u64, doc.text)
+    push_i32_field(mut out, 6u64, position_encoding_to_i32(doc.position_encoding))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Streaming `scip.Index` wire writer.
+///
+/// Enforces SCIP's streaming wire invariant by emitting `Index.metadata` (field 1) at creation
+/// before any `Index.documents` (field 2) or `Index.external_symbols` (field 3) entries.
+pub struct ScipStreamWriter {
+    priv buf: std.bytes.Bytes
+    priv item_buf: std.bytes.Bytes
+    priv leaf_buf: std.bytes.Bytes
+}
+
+/// Starts a streaming `scip.Index` payload with `metadata` emitted as the first field.
+pub fn ScipStreamWriter.start(metadata: Metadata, cap: u64 = 4096u64) -> ScipStreamWriter {
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let item_buf = std.bytes.Bytes.with_capacity(256u64)
+    let leaf_buf = std.bytes.Bytes.with_capacity(128u64)
+    push_metadata(mut item_buf, mut leaf_buf, metadata)
+    push_submessage(mut buf, 1u64, item_buf.view_of())
+    ScipStreamWriter { buf, item_buf, leaf_buf }
+}
+
+/// Appends one pre-encoded `scip.Document` payload (produced via `encode_document`).
+pub fn ScipStreamWriter.push_encoded_document(mut sw: ScipStreamWriter, doc_bytes: [u8]) {
+    push_submessage(mut sw.buf, 2u64, doc_bytes)
+}
+
+/// Encodes and appends one external `scip.SymbolInformation` entry.
+pub fn ScipStreamWriter.push_external_symbol(mut sw: ScipStreamWriter, sym: SymbolInformation) {
+    sw.item_buf.clear()
+    push_symbol_info(mut sw.item_buf, mut sw.leaf_buf, sym)
+    push_submessage(mut sw.buf, 3u64, sw.item_buf.view_of())
+}
+
+/// Returns the number of encoded bytes currently buffered in `sw`.
+pub fn ScipStreamWriter.buffered_len(sw: ScipStreamWriter) -> u64 {
+    sw.buf.len()
+}
+
+/// Borrows the currently buffered wire bytes for chunked streaming flushes.
+pub fn ScipStreamWriter.buffered_bytes(sw: ScipStreamWriter) -> [u8] from { sw } {
+    sw.buf.view_of()
+}
+
+/// Clears the internal chunk buffer after flushing its bytes to a sink, reusing its allocation.
+pub fn ScipStreamWriter.clear_buffer(mut sw: ScipStreamWriter) {
+    sw.buf.clear()
+}
+
+/// Consumes the stream writer and returns any remaining unflushed `scip.Index` protobuf bytes.
+pub fn ScipStreamWriter.finish(move sw: ScipStreamWriter) -> Vec<u8> {
+    match sw {
+        ScipStreamWriter { buf, .. } => std.bytes.Bytes.into_vec(move buf)
+    }
+}

@@ -286,6 +286,16 @@ ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 ```
 
+## SCIP (`scip.proto`) — Apache License 2.0
+
+The SCIP protocol schema in `compiler/scip/scip.proto` is vendored from `scip-code/scip`
+(commit `e01e97efac2f6b8c266b4d04825f1f1eab7b8f6c`) and used as the normative schema and `protoc`
+verification oracle for `compiler/scip/` and `blood scip`.
+
+- Copyright Sourcegraph, Inc. and SCIP contributors
+- Licensed under the Apache License, Version 2.0 (text below)
+- Source: <https://github.com/scip-code/scip/blob/e01e97efac2f6b8c266b4d04825f1f1eab7b8f6c/scip.proto>
+
 ## MIT License
 
 The MIT License below applies to each component above marked "MIT License", with the copyright
