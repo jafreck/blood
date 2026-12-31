@@ -1,0 +1,349 @@
+/// Neutral UTF-8 source byte-span scanning helpers shared by `blood lsp` and `blood scip`.
+///
+/// Handles comments (`//` and nested `/* ... */`), `@attr(...)` prefixes, raw `r#` identifiers,
+/// keyword boundaries, outer-paren stripping, and leading-dot variant head spans.
+namespace blood.drive
+
+/// Half-open UTF-8 byte span `[lo, hi)` inside a single source document.
+@derive(Copy, Eq, std.Hash)
+priv struct NavSpan {
+    priv lo: u64 = 0u64
+    priv hi: u64 = 0u64
+}
+
+priv fn nav_span(lo: u64, hi: u64) -> NavSpan {
+    if lo <= hi { NavSpan { lo, hi } } else { NavSpan { lo: hi, hi: lo } }
+}
+
+priv fn nav_span_from_text(sp: blood.TextSpan) -> NavSpan {
+    nav_span(sp.lo.to_u64(), sp.hi.to_u64())
+}
+
+priv fn nav_span_from_item_rel(item_file_lo: u64, rel_lo: u64, len: u64) -> Option<NavSpan> {
+    if len == 0u64 { return .None }
+    .Some(NavSpan { lo: item_file_lo + rel_lo, hi: item_file_lo + rel_lo + len })
+}
+
+priv fn nav_span_clamp(sp: NavSpan, bounds: NavSpan) -> NavSpan {
+    let lo = if sp.lo < bounds.lo { bounds.lo } else if sp.lo > bounds.hi { bounds.hi } else { sp.lo }
+    let hi = if sp.hi < lo { lo } else if sp.hi > bounds.hi { bounds.hi } else { sp.hi }
+    NavSpan { lo, hi }
+}
+
+priv fn nav_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn nav_is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn nav_is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Advances past ASCII whitespace, `//` line comments, and nested `/* ... */` block comments.
+priv fn nav_skip_ws_comments(raw: [u8], start: u64, limit: u64) -> u64 {
+    let p = start
+    while p < limit {
+        let b = raw[p]
+        if nav_is_ws_byte(b) {
+            p += 1u64
+        } else if p + 1u64 < limit && b == '/' && raw[p + 1u64] == '/' {
+            p += 2u64
+            while p < limit && raw[p] != '\n' { p += 1u64 }
+        } else if p + 1u64 < limit && b == '/' && raw[p + 1u64] == '*' {
+            p += 2u64
+            let depth: u64 = 1u64
+            while p + 1u64 < limit && depth > 0u64 {
+                if raw[p] == '/' && raw[p + 1u64] == '*' {
+                    depth += 1u64
+                    p += 2u64
+                } else if raw[p] == '*' && raw[p + 1u64] == '/' {
+                    depth -= 1u64
+                    p += 2u64
+                } else {
+                    p += 1u64
+                }
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Skips one `@attr` or `@attr(...)` prefix starting at `raw[start] == '@'`.
+priv fn nav_skip_attr(raw: [u8], start: u64, limit: u64) -> u64 {
+    let p = start
+    if p >= limit || raw[p] != '@' { return p }
+    p += 1u64
+    while p < limit && (nav_is_ident_byte(raw[p]) || raw[p] == '.' || raw[p] == '#') {
+        p += 1u64
+    }
+    let after_name = nav_skip_ws_comments(raw, p, limit)
+    if after_name >= limit || raw[after_name] != '(' { return p }
+    let depth: u64 = 0u64
+    let in_str = false
+    let esc = false
+    p = after_name
+    while p < limit {
+        let b = raw[p]
+        p += 1u64
+        if in_str {
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == '"' { in_str = false }
+        } else if b == '"' {
+            in_str = true
+        } else if b == '(' {
+            depth += 1u64
+        } else if b == ')' {
+            depth -= 1u64
+            if depth == 0u64 { return p }
+        }
+    }
+    limit
+}
+
+priv fn nav_match_kw(raw: [u8], pos: u64, limit: u64, kw: str) -> Option<u64> {
+    let m = kw.len()
+    if pos + m > limit { return .None }
+    for j in 0u64..m {
+        if raw[pos + j] != kw.byte(j) { return .None }
+    }
+    if pos + m < limit && nav_is_ident_byte(raw[pos + m]) { return .None }
+    .Some(pos + m)
+}
+
+/// Reads an identifier token (supporting `r#` raw identifiers) starting at `pos`.
+priv fn nav_read_ident_span(raw: [u8], pos: u64, limit: u64) -> Option<NavSpan> {
+    if pos >= limit { return .None }
+    let p = pos
+    if p + 2u64 < limit && raw[p] == 'r' && raw[p + 1u64] == '#' && nav_is_ident_byte(raw[p + 2u64]) {
+        p += 2u64
+    } else if !nav_is_ident_byte(raw[p]) {
+        return .None
+    }
+    while p < limit && nav_is_ident_byte(raw[p]) { p += 1u64 }
+    .Some(NavSpan { lo: pos, hi: p })
+}
+
+priv fn nav_ident_matches(raw: [u8], sp: NavSpan, want: str) -> bool {
+    let lo = if sp.lo + 2u64 <= sp.hi && raw[sp.lo] == 'r' && raw[sp.lo + 1u64] == '#' {
+        sp.lo + 2u64
+    } else {
+        sp.lo
+    }
+    let len = sp.hi - lo
+    if len != want.len() { return false }
+    for i in 0u64..len {
+        if raw[lo + i] != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn nav_trailing_ident(raw: [u8], sp: NavSpan) -> NavSpan {
+    let n = raw.len
+    if sp.lo >= sp.hi || sp.hi > n { return sp }
+    let hi = sp.hi
+    while hi > sp.lo && nav_is_ws_byte(raw[hi - 1u64]) { hi -= 1u64 }
+    if hi <= sp.lo { return sp }
+    let lo = hi
+    while lo > sp.lo && nav_is_ident_byte(raw[lo - 1u64]) { lo -= 1u64 }
+    if lo >= 2u64 && lo - 2u64 >= sp.lo && raw[lo - 2u64] == 'r' && raw[lo - 1u64] == '#' {
+        lo -= 2u64
+    }
+    if lo < hi { NavSpan { lo, hi } } else { sp }
+}
+
+/// Clamps `span` to `raw` and skips leading whitespace, comments, and outer `(`.
+priv fn nav_strip_outer_parens(raw: [u8], span: blood.TextSpan) -> (u64, u64) {
+    let lim = if span.hi.to_u64() < raw.len { span.hi.to_u64() } else { raw.len }
+    let p = span.lo.to_u64()
+    while p < lim {
+        p = nav_skip_ws_comments(raw, p, lim)
+        if p < lim && raw[p] == '(' {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    (p, lim)
+}
+
+/// Extracts a leading-dot variant head (`.Variant`), returning `(dot_lo, ident_span)` so LSP can
+/// cover `.Variant` while SCIP covers `Variant`.
+priv fn nav_implicit_head_span(raw: [u8], span: blood.TextSpan) -> Option<(u64, NavSpan)> {
+    let (p, lim) = nav_strip_outer_parens(raw, span)
+    if p >= lim || raw[p] != '.' { return .None }
+    let r = nav_skip_ws_comments(raw, p + 1u64, lim)
+    let seg = nav_read_ident_span(raw, r, lim) ?? return .None
+    .Some((p, seg))
+}
+
+/// Extracts the exact dotted head span of a written type or nominal pattern path (stopping
+/// before `<...>` type arguments, `{...}` fields, or `(...)` payloads, and stripping outer `(`).
+priv fn nav_head_span(raw: [u8], span: blood.TextSpan) -> Option<NavSpan> {
+    let (p, lim) = nav_strip_outer_parens(raw, span)
+    if p >= lim { return .None }
+    let first = nav_read_ident_span(raw, p, lim) ?? return .None
+    let head_lo = first.lo
+    let head_hi = first.hi
+    p = first.hi
+    while p < lim {
+        let q = nav_skip_ws_comments(raw, p, lim)
+        if q < lim && raw[q] == '.' {
+            let r = nav_skip_ws_comments(raw, q + 1u64, lim)
+            if nav_read_ident_span(raw, r, lim) is .Some(seg) {
+                head_hi = seg.hi
+                p = seg.hi
+                continue
+            }
+        }
+        break
+    }
+    .Some(NavSpan { lo: head_lo, hi: head_hi })
+}
+
+/// Extracts the exact identifier span of a `SurfaceParam` or `SurfaceClosureParam` binder,
+/// skipping any leading `@attr(...)` and `mut`/`move` modifier keywords (preserving `r#` raw
+/// identifiers such as `r#mut`).
+priv fn nav_param_name_span(raw: [u8], span: blood.TextSpan, name: str) -> Option<NavSpan> {
+    if name.len() == 0u64 || name == "_" { return .None }
+    let lim = if span.hi.to_u64() < raw.len() { span.hi.to_u64() } else { raw.len() }
+    let p = span.lo.to_u64()
+    if p >= lim { return .None }
+    while p < lim {
+        p = nav_skip_ws_comments(raw, p, lim)
+        if p < lim && raw[p] == '@' {
+            p = nav_skip_attr(raw, p, lim)
+        } else {
+            break
+        }
+    }
+    p = nav_skip_ws_comments(raw, p, lim)
+    if nav_match_kw(raw, p, lim, "mut") is .Some(next) {
+        p = nav_skip_ws_comments(raw, next, lim)
+    } else if nav_match_kw(raw, p, lim, "move") is .Some(next) {
+        p = nav_skip_ws_comments(raw, next, lim)
+    }
+    let id_sp = nav_read_ident_span(raw, p, lim) ?? return .None
+    if nav_ident_matches(raw, id_sp, name) { .Some(id_sp) } else { .None }
+}
+
+/// Extracts the exact identifier span of a written `let name ...` binding, returning `.None`
+/// for synthetic compiler-hoisted `Let` nodes (e.g. compound indexed assignment temps) that do
+/// not start with a `let` keyword.
+priv fn nav_let_binder_span(raw: [u8], span: blood.TextSpan, name: str) -> Option<NavSpan> {
+    if name.len() == 0u64 || name == "_" { return .None }
+    let lim = if span.hi.to_u64() < raw.len() { span.hi.to_u64() } else { raw.len() }
+    let p = nav_skip_ws_comments(raw, span.lo.to_u64(), lim)
+    let after_let = nav_match_kw(raw, p, lim, "let") ?? return .None
+    let q = nav_skip_ws_comments(raw, after_let, lim)
+    let id_sp = nav_read_ident_span(raw, q, lim) ?? return .None
+    if nav_ident_matches(raw, id_sp, name) { .Some(id_sp) } else { .None }
+}
+
+/// Extracts the declared identifier span for a field, variant, generic param, or bare pattern
+/// binder, skipping `@attr(...)` and declaration modifier keywords (`pub`, `priv`, `mut`, `move`,
+/// `const`, `fn`, `let`, `struct`, `enum`, `trait`, `service`, `layer`, `type`, `impl`) without
+/// matching raw-escaped keywords against modifiers. Returns `.None` when `name` is absent.
+priv fn nav_decl_ident_span(raw: [u8], span: blood.TextSpan, name: str) -> Option<NavSpan> {
+    if name.len() == 0u64 { return .None }
+    let lo = span.lo.to_u64()
+    let hi = span.hi.to_u64()
+    let limit = if hi <= raw.len { hi } else { raw.len }
+    let p = lo
+    while p < limit {
+        p = nav_skip_ws_comments(raw, p, limit)
+        if p < limit && raw[p] == '@' {
+            p = nav_skip_attr(raw, p, limit)
+            continue
+        }
+        let skipped_kw = for kw in ["pub", "priv", "mut", "move", "const", "fn", "let"] {
+            if nav_match_kw(raw, p, limit, kw) is .Some(n) {
+                p = n
+                break true
+            }
+        } else { false }
+        if skipped_kw { continue }
+        if nav_read_ident_span(raw, p, limit) is .Some(sp) {
+            if nav_ident_matches(raw, sp, name) { return .Some(sp) }
+            p = sp.hi
+            continue
+        }
+        break
+    }
+    .None
+}
+
+/// Locates the `impl` keyword span inside an `impl` header starting at `start_lo`, skipping
+/// leading whitespace, comments, `@attr(...)`, and optional `pub`/`priv` visibility modifiers.
+priv fn nav_find_impl_keyword_span(raw: [u8], start_lo: u64, limit: u64) -> Option<NavSpan> {
+    let lim = if limit <= raw.len { limit } else { raw.len }
+    let p = start_lo
+    while p < lim {
+        p = nav_skip_ws_comments(raw, p, lim)
+        if p < lim && raw[p] == '@' {
+            p = nav_skip_attr(raw, p, lim)
+            continue
+        }
+        if nav_match_kw(raw, p, lim, "pub") is .Some(n) {
+            p = n
+            continue
+        }
+        if nav_match_kw(raw, p, lim, "priv") is .Some(n) {
+            p = n
+            continue
+        }
+        if nav_match_kw(raw, p, lim, "impl") is .Some(end) {
+            return .Some(NavSpan { lo: p, hi: end })
+        }
+        break
+    }
+    .None
+}
+
+/// Locates the labeled field identifier immediately preceding `: <value>` in a struct/variant
+/// constructor or pattern.
+priv fn nav_labeled_field_span(raw: [u8], value_lo: u64, name: str) -> Option<NavSpan> {
+    if name.len() == 0u64 || value_lo > raw.len { return .None }
+    let p = value_lo
+    while p > 0u64 && nav_is_ws_byte(raw[p - 1u64]) { p -= 1u64 }
+    if p == 0u64 || raw[p - 1u64] != ':' { return .None }
+    p -= 1u64
+    let sp = nav_trailing_ident(raw, NavSpan { lo: 0u64, hi: p })
+    if sp.lo < sp.hi && nav_ident_matches(raw, sp, name) { .Some(sp) } else { .None }
+}
+
+/// Finds the last whole single-segment identifier matching `label` (including `r#`-prefixed
+/// spellings) in `raw[lo..hi]`.
+priv fn nav_find_last_ident(raw: [u8], label: str, lo: u64, hi: u64) -> Option<NavSpan> {
+    let m = label.len()
+    let n = raw.len()
+    if m == 0u64 || hi < lo || hi - lo < m { return .None }
+    let found: Option<NavSpan> = .None
+    let i = lo
+    while hi - i >= m {
+        let before_ok = i == 0u64 || !nav_is_ident_byte(raw[i - 1u64])
+        if before_ok && nav_read_ident_span(raw, i, hi) is .Some(head) {
+            let after_ok = head.hi == n || !nav_is_ident_byte(raw[head.hi])
+            if after_ok && nav_ident_matches(raw, head, label) {
+                found = .Some(head)
+            }
+            i = head.hi
+        } else {
+            i += 1u64
+        }
+    }
+    found
+}
+
+/// Returns the final `.`-separated segment of `name`.
+priv fn nav_last_segment(name: str) -> str {
+    match k2_last_dot(name) {
+        .Some(at) => if at + 1u64 < name.len() { name[at + 1u64..name.len()].clone() } else { "" }
+        .None => name.clone()
+    }
+}

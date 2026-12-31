@@ -3183,17 +3183,17 @@ priv fn lt_assert_pat_nav(
     spelling: str,
     want: Option<u64>,
 ) {
-    let ctx = LspNavCtx {
+    let ctx = NavSurfCtx { raw: std.bytes.of_str(spelling) }
+    let sink = LspNavSink {
         origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
-        raw: std.bytes.of_str(spelling),
         resolver: r.clone(),
         self_target,
         self_path: self_path.clone(),
     }
-    lsp_nav_emit_pat_path(mut ctx, "demo", spelling, blood.TextSpan { lo: 0, hi: spelling.len().to_u32() })
+    sink.on_pat_path(ctx, "demo", spelling, blood.TextSpan { lo: 0, hi: spelling.len().to_u32() })
     match want {
-        .Some(def_index) => assert ctx.out.len() == 1 && ctx.out[0].target == .Def { def_index }
-        .None => assert ctx.out.len() == 0
+        .Some(def_index) => assert sink.out.len() == 1 && sink.out[0].target == .Def { def_index }
+        .None => assert sink.out.len() == 0
     }
 }
 
@@ -3286,24 +3286,24 @@ test "lsp nav: Self.Variant patterns resolve to enclosing enum in impl" {
         lt_assert_pat_nav(r, .None, .None, "Self.Open", .None)
         lt_assert_pat_nav(r, .Some(7), .None, "Self.Open", .None)
         lt_assert_pat_nav(r, .Some(7), .Some("Door"), "Selfish", .None)
-        let ctx_self_only = LspNavCtx {
+        let ctx_self_only = NavSurfCtx { raw: std.bytes.of_str("Self") }
+        let sink_self_only = LspNavSink {
             origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
-            raw: std.bytes.of_str("Self"),
             resolver: r.clone(),
             self_target: .Some(7),
             self_path: .None,
         }
-        lsp_nav_emit_type_path(mut ctx_self_only, "demo", "Self", blood.TextSpan { lo: 0, hi: 4 })
-        assert ctx_self_only.out.len() == 1 && ctx_self_only.out[0].target == .Def { def_index: 7 }
-        let ctx_type_no_sub = LspNavCtx {
+        sink_self_only.on_type_path(ctx_self_only, "demo", "Self", blood.TextSpan { lo: 0, hi: 4 }, .None)
+        assert sink_self_only.out.len() == 1 && sink_self_only.out[0].target == .Def { def_index: 7 }
+        let ctx_type_no_sub = NavSurfCtx { raw: std.bytes.of_str("Self.Open") }
+        let sink_type_no_sub = LspNavSink {
             origin: LspNavOrigin { rel: "src/main.blood", pkg: "demo" },
-            raw: std.bytes.of_str("Self.Open"),
             resolver: r.clone(),
             self_target: .Some(7),
             self_path: .Some("Door"),
         }
-        lsp_nav_emit_type_path(mut ctx_type_no_sub, "demo", "Self.Open", blood.TextSpan { lo: 0, hi: 9 })
-        assert ctx_type_no_sub.out.len() == 0
+        sink_type_no_sub.on_type_path(ctx_type_no_sub, "demo", "Self.Open", blood.TextSpan { lo: 0, hi: 9 }, .None)
+        assert sink_type_no_sub.out.len() == 0
 
         lt_assert_pat_nav(r, .Some(7), .Some("Door"), "Self.Payload", .Some(10))
         lt_assert_pat_nav(r, .Some(7), .None, "Self.Payload", .None)
