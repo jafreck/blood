@@ -1,0 +1,505 @@
+/// Compiler-exact expression and pattern resolution from `Check`'s `.TypedCore` `Cfg`.
+///
+/// Runs a single parallel `PinnedCheckout.inspect` wave over target definitions and extracts
+/// immutable per-row facts (`ScipCheckedIndex`) using shared neutral primitives from
+/// `compiler/drive/nav/cfg.blood`.
+namespace blood.drive
+
+/// Resolved callee of an `Op.Call` or `SplicedCallSite`.
+priv enum ScipCallTarget {
+    /// Direct function, companion function, or `SelfRef` call.
+    Def { id: blood_core.DefId }
+    /// Trait or service operation (`owner#op_name().`).
+    Op { owner: blood_core.DefId, op_name: str }
+}
+
+/// Resolved struct field access (`owner#field.`) with exact read/write classification.
+priv struct ScipFieldTarget {
+    priv owner: blood_core.DefId
+    priv field: str
+    priv is_write: bool
+}
+
+/// Resolved nominal constructor (`Op.Make`) for explicit or implicit enum/struct expressions.
+priv struct ScipMakeTarget {
+    priv owner: blood_core.DefId
+    priv variant: str
+}
+
+/// Per-`K2Read`-row semantic facts extracted from `Check`'s `.TypedCore`.
+priv struct ScipRowFacts {
+    priv calls: Map<u32, ScipCallTarget> = Map.new()
+    priv fields: Map<u32, ScipFieldTarget> = Map.new()
+    priv makes: Map<u32, ScipMakeTarget> = Map.new()
+    priv consts: Map<u32, blood_core.DefId> = Map.new()
+    priv write_exprs: Set<u32> = Set.new()
+    priv switches: Map<u32, Vec<NavSwitchEntry>> = Map.new()
+}
+
+/// Read-only workspace-wide `Check` facts shared across parallel SCIP document workers.
+priv struct ScipCheckedIndex {
+    priv rows: Map<u64, ScipRowFacts> = Map.new()
+    priv enum_variants: Map<blood_core.DefId, Set<str>> = Map.new()
+}
+
+priv struct ScipCfgRefs {
+    priv seen: Set<blood_core.DefId> = Set.new()
+    priv ids: Vec<blood_core.DefId> = []
+}
+
+priv fn scip_note_ref(mut refs: ScipCfgRefs, id: blood_core.DefId) {
+    if id.hi == 0u64 && id.lo == 0u64 { return }
+    if refs.seen.insert(id) {
+        refs.ids.push(id)
+    }
+}
+
+priv fn scip_cfg_resolve_callee(
+    mut cs: blood.query.QuerySession,
+    mut ctx: NavCfgCtx,
+    mut refs: ScipCfgRefs,
+    callee: blood.Callee,
+) -> Option<ScipCallTarget> needs { std.sys.Fs } {
+    match callee {
+        .Slot { slot } => {
+            let id = nav_cfg_slot_id(ctx, slot) ?? return .None
+            scip_note_ref(mut refs, id)
+            .Some(.Def { id })
+        }
+        .SelfRef => {
+            let id = ctx.owner_id ?? return .None
+            scip_note_ref(mut refs, id)
+            .Some(.Def { id })
+        }
+        .Op { slot, op } => {
+            let owner = nav_cfg_slot_id(ctx, slot) ?? return .None
+            scip_note_ref(mut refs, owner)
+            nav_ensure_sig_shape(mut cs, mut ctx, owner)
+            let oi = op.to_u64()
+            match ctx.sig_cache.get_view(owner) {
+                .Some(.Trait { ops }) if oi < ops.len() => .Some(.Op { owner, op_name: ops[oi].clone() })
+                .Some(.Service { ops }) if oi < ops.len() => .Some(.Op { owner, op_name: ops[oi].clone() })
+                _ => .Some(.Def { id: owner })
+            }
+        }
+        .Member { index } => {
+            let owner = ctx.owner_id ?? return .None
+            scip_note_ref(mut refs, owner)
+            nav_ensure_sig_shape(mut cs, mut ctx, owner)
+            let oi = index.to_u64()
+            match ctx.sig_cache.get_view(owner) {
+                .Some(.Trait { ops }) if oi < ops.len() => .Some(.Op { owner, op_name: ops[oi].clone() })
+                .Some(.Service { ops }) if oi < ops.len() => .Some(.Op { owner, op_name: ops[oi].clone() })
+                _ => .None
+            }
+        }
+        .Local { .. } => .None
+    }
+}
+
+/// Walks a `Cfg` `Place` chain upward in lockstep with a `Def` expression chain (`Field` / `Index`
+/// / `Local` / `Param`) so arbitrarily nested struct field chains get compiler-exact owner
+/// `DefId`s and read/write roles.
+priv fn scip_cfg_walk_place_expr(
+    mut cs: blood.query.QuerySession,
+    mut ctx: NavCfgCtx,
+    mut refs: ScipCfgRefs,
+    exprs: [std.meta.ExprNode],
+    g: blood.cfg.Cfg,
+    place_id: blood.cfg.PlaceId,
+    expr_id: u64,
+    is_write: bool,
+    mut out: ScipRowFacts,
+) needs { std.sys.Fs } {
+    let cur_p = blood.Ordinal.index(place_id)
+    let cur_e = expr_id
+    for _ in 0u64..NAV_CFG_MAX_DEPTH {
+        if cur_p >= g.places.rows.len() || cur_e >= exprs.len() { return }
+        let p = g.places.rows[cur_p]
+        let n_steps = p.steps.len()
+        if n_steps == 0u64 {
+            if is_write && (exprs[cur_e] is .Local { .. } | .Param { .. }) {
+                let _ = out.write_exprs.insert(cur_e.to_u32())
+            }
+            return
+        }
+        let last_step = p.steps[n_steps - 1u64]
+        let .Some(up_id) = p.up else { return }
+        let up_idx = blood.Ordinal.index(up_id)
+        if up_idx >= g.places.rows.len() { return }
+        match last_step {
+            .Deref => {
+                cur_p = up_idx
+                continue
+            }
+            .Field { index } => {
+                if exprs[cur_e] is .Field { base, field } {
+                    let up_ty = g.places.rows[up_idx].ty
+                    if nav_cfg_peel_view_mut(g.types, up_ty) is .Some(ti) {
+                        if g.types.nodes[ti] is .Named { slot, .. } {
+                            if nav_cfg_resolve_slot_path(mut cs, mut ctx, slot) is .Some(owner) {
+                                scip_note_ref(mut refs, owner)
+                                nav_ensure_sig_shape(mut cs, mut ctx, owner)
+                                let fi = index.to_u64()
+                                if ctx.sig_cache.get_view(owner) is .Some(.Struct { fields })
+                                    && fi < fields.len()
+                                    && fields[fi] == field
+                                {
+                                    let key = cur_e.to_u32()
+                                    let merged_write = is_write || (match out.fields.get_view(key) {
+                                        .Some(prev) => prev.is_write
+                                        .None => false
+                                    })
+                                    out.fields.insert(key, ScipFieldTarget {
+                                        owner,
+                                        field: field.clone(),
+                                        is_write: merged_write,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    cur_p = up_idx
+                    cur_e = base.id
+                    continue
+                }
+                return
+            }
+            .Element { .. } => {
+                if exprs[cur_e] is .Index { base, .. } {
+                    cur_p = up_idx
+                    cur_e = base.id
+                    continue
+                }
+                return
+            }
+            .VariantField { .. } | .UnionField { .. } => return
+        }
+    }
+}
+
+priv fn scip_cfg_record_call(
+    mut cs: blood.query.QuerySession,
+    mut ctx: NavCfgCtx,
+    mut refs: ScipCfgRefs,
+    exprs: [std.meta.ExprNode],
+    g: blood.cfg.Cfg,
+    eid: u32,
+    callee: blood.Callee,
+    conventions: [blood.Binder],
+    mut out: ScipRowFacts,
+    args_places: [Option<blood.cfg.PlaceId>],
+) needs { std.sys.Fs } {
+    let ei = eid.to_u64()
+    if ei >= exprs.len() { return }
+    if exprs[ei] is .Call { args: expr_args, .. } {
+        if !out.calls.contains(eid) {
+            if scip_cfg_resolve_callee(mut cs, mut ctx, mut refs, callee) is .Some(target) {
+                out.calls.insert(eid, target)
+            }
+        }
+        let lim = if conventions.len < args_places.len { conventions.len } else { args_places.len }
+        let n_args = if lim < expr_args.len() { lim } else { expr_args.len() }
+        for ai in 0u64..n_args {
+            if conventions[ai] is .Mut {
+                if args_places[ai] is .Some(pid) {
+                    scip_cfg_walk_place_expr(
+                        mut cs, mut ctx, mut refs, exprs, g, pid, expr_args[ai].value.id, true, mut out,
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv struct ScipCfgCallHit {
+    priv dst: u64
+    priv callee: blood.Callee
+    priv conventions: Vec<blood.Binder>
+    priv places: Vec<Option<blood.cfg.PlaceId>>
+}
+
+priv struct ScipCfgMakeHit {
+    priv dst: u64
+    priv owner: blood_core.DefId
+    priv variant: str
+}
+
+priv fn scip_cfg_extract(
+    mut cs: blood.query.QuerySession,
+    mut ctx: NavCfgCtx,
+    mut refs: ScipCfgRefs,
+    exprs: [std.meta.ExprNode],
+    g: blood.cfg.Cfg,
+    mut out: ScipRowFacts,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth >= NAV_CFG_MAX_DEPTH { return }
+    let n_ops = g.ops.rows.len()
+    let n_spans = g.spans.rows.len()
+    let lim = if n_ops < n_spans { n_ops } else { n_spans }
+
+    let call_hits: Map<u32, Vec<ScipCfgCallHit>> = Map.new()
+    let make_hits: Map<u32, Vec<ScipCfgMakeHit>> = Map.new()
+    let sink = NavTempUseSink {}
+    for oi in 0u64..lim {
+        let op = g.ops.rows[oi]
+        let .Some(eid) = g.spans.rows[oi] else { continue }
+        let ei = eid.to_u64()
+        if ei >= exprs.len() { continue }
+        nav_record_op_temp_uses(mut sink, g, eid, oi, op)
+        match op {
+            .Read { site, .. } => {
+                let si = blood.Ordinal.index(site)
+                if si < g.uses.rows.len() {
+                    let pid = g.uses.rows[si].place
+                    let is_w = g.uses.rows[si].how is .Mut
+                    scip_cfg_walk_place_expr(mut cs, mut ctx, mut refs, exprs, g, pid, ei, is_w, mut out)
+                }
+            }
+            .Fill { dst, .. } => {
+                let target_e = match exprs[ei] {
+                    .Assign { place, .. } => place.id
+                    _ => ei
+                }
+                scip_cfg_walk_place_expr(mut cs, mut ctx, mut refs, exprs, g, dst, target_e, true, mut out)
+            }
+            .Bind { site, .. } => {
+                let si = blood.Ordinal.index(site)
+                if si < g.uses.rows.len() {
+                    scip_cfg_walk_place_expr(mut cs, mut ctx, mut refs, exprs, g, g.uses.rows[si].place, ei, false, mut out)
+                }
+            }
+            .Call { dst, callee, args, conventions, .. } => {
+                if exprs[ei] is .Call { .. } {
+                    let places: Vec<Option<blood.cfg.PlaceId>> = Vec.with_capacity(args.len())
+                    for a in args {
+                        match a {
+                            .Site { site } => {
+                                let si = blood.Ordinal.index(site)
+                                if si < g.uses.rows.len() {
+                                    places.push(.Some(g.uses.rows[si].place))
+                                } else {
+                                    places.push(.None)
+                                }
+                            }
+                            .Temp { .. } => places.push(.None)
+                        }
+                    }
+                    call_hits.push_entry<u32, ScipCfgCallHit>(eid, ScipCfgCallHit {
+                        dst: blood.Ordinal.index(dst),
+                        callee,
+                        conventions: conventions.clone(),
+                        places: move places,
+                    })
+                }
+            }
+            .Make { dst, shape, .. } => {
+                let d_idx = blood.Ordinal.index(dst)
+                if d_idx < g.temps.rows.len() {
+                    if nav_cfg_peel_view_mut(g.types, g.temps.rows[d_idx]) is .Some(ti) {
+                        if g.types.nodes[ti] is .Named { slot, .. } {
+                            if nav_cfg_resolve_slot_path(mut cs, mut ctx, slot) is .Some(owner) {
+                                scip_note_ref(mut refs, owner)
+                                match shape {
+                                    .Enum { variant } => {
+                                        nav_ensure_sig_shape(mut cs, mut ctx, owner)
+                                        let vi = variant.to_u64()
+                                        if ctx.sig_cache.get_view(owner) is .Some(.Enum { variants }) && vi < variants.len() {
+                                            let vname = variants[vi].0
+                                            let want_match = match exprs[ei] {
+                                                .EnumInit { variant: wv, .. } => wv == vname
+                                                .Call { has_member: true, member, .. } => member == vname
+                                                _ => false
+                                            }
+                                            if want_match {
+                                                make_hits.push_entry<u32, ScipCfgMakeHit>(eid, ScipCfgMakeHit {
+                                                    dst: d_idx,
+                                                    owner,
+                                                    variant: vname.clone(),
+                                                })
+                                            }
+                                        }
+                                    }
+                                    .Struct => {
+                                        if exprs[ei] is .StructInit { .. } | .StructUpdate { .. } {
+                                            make_hits.push_entry<u32, ScipCfgMakeHit>(eid, ScipCfgMakeHit {
+                                                dst: d_idx,
+                                                owner,
+                                                variant: "",
+                                            })
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Pure { scalar: .Const { target }, .. } => {
+                if exprs[ei] is .Def { .. } {
+                    if scip_cfg_resolve_callee(mut cs, mut ctx, mut refs, target) is .Some(.Def { id }) {
+                        out.consts.insert(eid, id)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Resolve result-producing `Op.Make` per `eid`, filtering out inner consumed temps when
+    // multiple `Op.Make` ops share one expression id.
+    let make_eids: Vec<u32> = [eid for eid in make_hits.keys_view()]
+    for eid in make_eids {
+        let .Some(hits) = make_hits.remove(eid) else { continue }
+        if hits.len() == 0u64 { continue }
+        let chosen = if hits.len() >= 2u64 {
+            let consumed = nav_consumed_temp_set(sink, eid)
+            let picked: Option<u64> = .None
+            for hi in 0u64..hits.len() {
+                if !consumed.contains(hits[hi].dst) {
+                    picked = .Some(hi)
+                    break
+                }
+            }
+            picked ?? (hits.len() - 1u64)
+        } else { 0u64 }
+        let h = hits[chosen]
+        out.makes.insert(eid, ScipMakeTarget { owner: h.owner, variant: h.variant.clone() })
+    }
+
+    // Resolve result-producing `Op.Call` per `eid`, preferring unconsumed result temps over
+    // inner coercion/default-arg helper calls sharing the same expression id.
+    let call_eids: Vec<u32> = [eid for eid in call_hits.keys_view()]
+    for eid in call_eids {
+        let .Some(hits) = call_hits.remove(eid) else { continue }
+        if hits.len() == 0u64 { continue }
+        let chosen = if hits.len() >= 2u64 {
+            let consumed = nav_consumed_temp_set(sink, eid)
+            let picked: Option<u64> = .None
+            for hi in 0u64..hits.len() {
+                if !consumed.contains(hits[hi].dst) {
+                    picked = .Some(hi)
+                    break
+                }
+            }
+            picked ?? (hits.len() - 1u64)
+        } else { 0u64 }
+        let h = hits[chosen]
+        scip_cfg_record_call(
+            mut cs, mut ctx, mut refs, exprs, g, eid, h.callee, h.conventions.view_of(), mut out, h.places.view_of(),
+        )
+    }
+
+    for sc in g.spliced_calls {
+        let .Some(eid) = sc.span else { continue }
+        let convs: Vec<blood.Binder> = Vec.with_capacity(sc.args.len())
+        let places: Vec<Option<blood.cfg.PlaceId>> = Vec.with_capacity(sc.args.len())
+        for a in sc.args {
+            convs.push(a.binder)
+            places.push(a.place)
+        }
+        scip_cfg_record_call(
+            mut cs, mut ctx, mut refs, exprs, g, eid, sc.callee, convs.view_of(), mut out, places.view_of(),
+        )
+    }
+
+    let next = depth + 1u64
+    for cl in g.closures.rows {
+        scip_cfg_extract(mut cs, mut ctx, mut refs, exprs, cl.body, mut out, next)
+    }
+    for cl in g.capture_facts {
+        scip_cfg_extract(mut cs, mut ctx, mut refs, exprs, cl.body, mut out, next)
+    }
+}
+
+/// Runs a single parallel read-only `Check` inspection wave over all target definitions and
+/// returns `(ScipCheckedIndex, referenced_def_ids)`.
+priv fn scip_collect_checked_index(
+    read: K2Read,
+    target_rows: [u64],
+) -> (ScipCheckedIndex, Vec<blood_core.DefId>) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+    let out = ScipCheckedIndex {}
+    let cand_rows: Vec<u64> = []
+    let check_products: Vec<blood_core.Product> = []
+    for ti in target_rows {
+        let d = read.defs[ti]
+        if !d.loaded || (d.id.hi == 0u64 && d.id.lo == 0u64) { continue }
+        if d.def.exprs.len() == 0u64 { continue }
+        cand_rows.push(ti)
+        check_products.push(blood.query.member_product(d.id, .Check))
+    }
+    if check_products.len() == 0u64 { return (out, []) }
+
+    let req = read.request.clone()
+    req.scope = .Roots(check_products)
+    let std_cache = read.lib.pack_path(req.mode)
+    if qv2_wants_std_proofs(read.sites, req.upstream is .Some(_), read.dirty) {
+        let disk = blood.drive_core.system_disk()
+        read.lib.proofs(disk, std_cache, read.sites.library.prefetch.clone(), mut req)
+    }
+    read.lib.attach_proof_dir(std_cache, mut req)
+    let cs = read.pin.inspect(req)?
+
+    let ctx = NavCfgCtx {}
+    let refs = ScipCfgRefs {}
+    for row in cand_rows {
+        let d = read.defs[row]
+        let .Some(core) = nav_load_checked_core(mut cs, d.id) else { continue }
+        let .Checked { cfg, ops, slot_lineages, closing_lineages, step_cfg, .. } = core.types else { continue }
+        ctx.owner_id = .Some(d.id)
+        ctx.slot_lineages = move slot_lineages
+        ctx.closing_lineages = move closing_lineages
+
+        let facts = ScipRowFacts {}
+        let exprs_v = d.def.exprs.view_of()
+        let switch_enums: Vec<blood_core.DefId> = []
+        scip_cfg_extract(mut cs, mut ctx, mut refs, exprs_v, cfg, mut facts, 0u64)
+        nav_cfg_collect_switches(
+            mut cs, mut ctx, exprs_v, cfg, .None, mut facts.switches, mut switch_enums, 0u64,
+        )
+        for op_cfg in ops {
+            scip_cfg_extract(mut cs, mut ctx, mut refs, exprs_v, op_cfg, mut facts, 0u64)
+            nav_cfg_collect_switches(
+                mut cs, mut ctx, exprs_v, op_cfg, .None, mut facts.switches, mut switch_enums, 0u64,
+            )
+        }
+        if step_cfg is .Some(sc) {
+            scip_cfg_extract(mut cs, mut ctx, mut refs, exprs_v, sc, mut facts, 0u64)
+            nav_cfg_collect_switches(
+                mut cs, mut ctx, exprs_v, sc, .None, mut facts.switches, mut switch_enums, 0u64,
+            )
+        }
+        for eid in switch_enums { scip_note_ref(mut refs, eid) }
+        out.rows.insert(row, move facts)
+    }
+
+    for eid in ctx.sig_cache.keys_view() {
+        if ctx.sig_cache.get_view(eid) is .Some(.Enum { variants }) {
+            let vset = Set.new<str>()
+            for v in variants { let _ = vset.insert_str_view(v.0) }
+            out.enum_variants.insert(eid, move vset)
+        }
+    }
+    (out, refs.ids)
+}
+
+priv fn scip_enum_has_variant(
+    checked_ix: ScipCheckedIndex,
+    read: K2Read,
+    enum_id: blood_core.DefId,
+    variant: str,
+) -> bool {
+    if checked_ix.enum_variants.get_view(enum_id) is .Some(vs) {
+        return vs.contains_str(variant)
+    }
+    if read.by_id.get_cloned(enum_id) is .Some(row) && row < read.defs.len() && read.defs[row].loaded {
+        if read.defs[row].def.kind is .Enum { variants, .. } {
+            for v in variants {
+                if v.name == variant { return true }
+            }
+        }
+    }
+    false
+}

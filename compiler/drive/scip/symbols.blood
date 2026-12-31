@@ -1,0 +1,713 @@
+/// Workspace symbol table, SCIP symbol formatting, canonical `blood.Names` construction, and
+/// semantic relationships for `blood scip`. Zero LSP dependencies.
+namespace blood.drive
+
+/// Validated `blood scip` request operands.
+pub struct ScipRequest {
+    pub paths: Vec<str> = []
+    pub out: str = "index.scip"
+    pub include_text: bool = false
+}
+
+/// Compact SCIP metadata for one indexed `K2Def` row.
+priv struct ScipDefEntry {
+    priv row: u64
+    priv pkg: str
+    priv ns: str
+    priv label: str
+    priv display: str
+    priv rel: str
+    priv tag: str
+    priv is_private: bool
+    priv is_upstream: bool
+    priv is_test: bool
+    priv is_companion: bool
+    priv has_self_receiver: bool = false
+    /// Owning type `def_index` when this entry is a companion function (`Point.sum` -> `Point`).
+    priv owner_def: Option<u64> = .None
+    priv has_span: bool
+    priv span: NavSpan
+    priv selection_span: NavSpan
+    priv item_file_lo: u64
+    priv sig: str
+    priv doc: str
+    priv scip_symbol: str
+    priv scip_kind: blood.scip.SymbolKind
+    priv syntax_kind: blood.scip.SyntaxKind
+    priv display_name: str
+    priv relationships: Vec<blood.scip.Relationship> = []
+}
+
+/// Shared read-only SCIP workspace symbol index built from one `K2Read`.
+priv struct ScipWorkspaceIndex {
+    priv defs: Vec<ScipDefEntry> = []
+    priv row_to_def: Map<u64, u64> = Map.new()
+    priv id_to_def: Map<blood_core.DefId, u64> = Map.new()
+    /// Anchored (non-stub) definitions per checkout-relative file path.
+    priv defs_by_path: Map<str, Vec<u64>> = Map.new()
+    /// All definitions per checkout-relative file path (including attached `@derive` stubs) so
+    /// per-file `blood.Names` stays O(file_slots) while keeping `@derive` targets visible.
+    priv all_defs_by_path: Map<str, Vec<u64>> = Map.new()
+    priv pkg_by_path: Map<str, str> = Map.new()
+    priv trust_by_path: Map<str, blood.PackageTrust> = Map.new()
+}
+
+/// Encodes a `ScipWorkspaceIndex.defs` index into a non-zero `blood.Hash` sentinel for `blood.Names`.
+priv fn scip_encode_def_hash(def_idx: u64) -> blood.Hash {
+    blood.Hash { a: def_idx + 1u64, b: 0x5c1bu64, c: 0u64, d: 0u64 }
+}
+
+/// Decodes a `blood.Hash` produced by `scip_encode_def_hash` back to its `defs` index.
+priv fn scip_decode_def_hash(h: blood.Hash, n_defs: u64) -> Option<u64> {
+    if h.b != 0x5c1bu64 || h.c != 0u64 || h.d != 0u64 || h.a == 0u64 { return .None }
+    let idx = h.a - 1u64
+    if idx < n_defs { .Some(idx) } else { .None }
+}
+
+priv fn scip_note_file_name_def(
+    ix: ScipWorkspaceIndex,
+    di: u64,
+    mut seen: Set<u64>,
+    mut out: Vec<u64>,
+) {
+    if di >= ix.defs.len() || !seen.insert(di) { return }
+    out.push(di)
+    if ix.defs[di].owner_def is .Some(odi) && odi < ix.defs.len() && seen.insert(odi) {
+        out.push(odi)
+    }
+}
+
+/// Builds a minimal, package-exact `blood.Names` snapshot for `blood.resolve.Session` on file
+/// `(rel, rel_pkg)` in O(file_slots) time instead of O(workspace_defs).
+///
+/// Seeds only definitions declared in `rel` plus the compiler-resolved `slots` (and `Check`
+/// targets) of every item in `rel` (including attached `@derive` stubs) and their companion
+/// owners, eliminating per-file O(D) scans/clones and cross-package name collisions.
+priv fn scip_build_file_names(
+    ix: ScipWorkspaceIndex,
+    read: K2Read,
+    checked_ix: ScipCheckedIndex,
+    rel: str,
+    rel_pkg: str,
+) -> blood.Names {
+    let file_defs = ix.all_defs_by_path.get_cloned_str(rel) ?? []
+    let seen = Set.new<u64>()
+    let cand_defs: Vec<u64> = Vec.with_capacity(file_defs.len() * 4u64 + 16u64)
+
+    for di in file_defs {
+        scip_note_file_name_def(ix, di, mut seen, mut cand_defs)
+        let row = ix.defs[di].row
+        if row < read.defs.len() && read.defs[row].loaded {
+            for sid in read.defs[row].slots {
+                if ix.id_to_def.get_cloned(sid) is .Some(to_di) {
+                    scip_note_file_name_def(ix, to_di, mut seen, mut cand_defs)
+                }
+            }
+        }
+        if checked_ix.rows.get_view(row) is .Some(facts) {
+            for cid in facts.consts.values_view() {
+                if ix.id_to_def.get_cloned(cid) is .Some(to_di) {
+                    scip_note_file_name_def(ix, to_di, mut seen, mut cand_defs)
+                }
+            }
+            for ft in facts.fields.values_view() {
+                if ix.id_to_def.get_cloned(ft.owner) is .Some(to_di) {
+                    scip_note_file_name_def(ix, to_di, mut seen, mut cand_defs)
+                }
+            }
+            for mt in facts.makes.values_view() {
+                if ix.id_to_def.get_cloned(mt.owner) is .Some(to_di) {
+                    scip_note_file_name_def(ix, to_di, mut seen, mut cand_defs)
+                }
+            }
+            for ct in facts.calls.values_view() {
+                let target_id = match ct {
+                    .Def { id } => id
+                    .Op { owner, .. } => owner
+                }
+                if ix.id_to_def.get_cloned(target_id) is .Some(to_di) {
+                    scip_note_file_name_def(ix, to_di, mut seen, mut cand_defs)
+                }
+            }
+        }
+    }
+
+    let bindings: Map<str, blood.Hash> = Map.with_capacity(cand_defs.len() + 16u64)
+    // Pass 1: public definitions referenced by or declared in this file.
+    for di in cand_defs {
+        let e = ix.defs[di]
+        if e.is_private || e.display.len() == 0u64 || e.tag == "impl" || e.tag == "test" { continue }
+        let h = scip_encode_def_hash(di)
+        if !bindings.contains_str(e.display) {
+            bindings.insert(e.display.clone(), h)
+        }
+        if blood.testing_alias(e.display) is .Some(alt) && !bindings.contains_str(alt) {
+            bindings.insert(move alt, h)
+        }
+    }
+    // Pass 2: same-package sibling `priv` non-companion definitions referenced by this file.
+    for di in cand_defs {
+        let e = ix.defs[di]
+        if !e.is_private || e.is_upstream || e.pkg != rel_pkg || e.rel == rel { continue }
+        if e.label.len() == 0u64 || e.label.contains(".") || e.tag == "impl" || e.tag == "test" { continue }
+        let ukey = "${e.ns}\n${e.label}"
+        if !bindings.contains_str(ukey) {
+            bindings.insert(move ukey, scip_encode_def_hash(di))
+        }
+    }
+    // Pass 3: declaring-file `priv` definitions (both unqualified and qualified, taking priority).
+    for di in cand_defs {
+        let e = ix.defs[di]
+        if !e.is_private || e.rel != rel || e.tag == "impl" || e.tag == "test" { continue }
+        let h = scip_encode_def_hash(di)
+        if e.display.len() > 0u64 {
+            bindings.insert(e.display.clone(), h)
+        }
+        if e.label.len() > 0u64 && !e.label.contains(".") {
+            bindings.insert("${e.ns}\n${e.label}", h)
+        }
+    }
+    blood.Names {
+        bindings,
+        by_hash: Map.new(),
+        prelude: blood.resolve.std_prelude(),
+    }
+}
+
+/// Whether `d` is an unexpanded `@derive` impl stub without its own physical source anchor.
+priv fn scip_is_derive_stub(d: K2Def) -> bool {
+    d.attached is .Some(_)
+}
+
+/// Anchors physical item span and selection span for `d` directly from `d.anchor` + `d.prefix`
+/// + `blood.parse_item_name_span`. For `impl`, pins `selection_span` strictly to the `impl`
+/// keyword (`item_file_lo..item_file_lo + 4`) so it never overlaps `Trait` / `Self` references.
+priv fn scip_anchor_def(read: K2Read, d: K2Def, allow_span: bool) -> (bool, NavSpan, NavSpan, u64) {
+    let empty = NavSpan {}
+    if !allow_span || scip_is_derive_stub(d) { return (false, empty, empty, 0u64) }
+    let .Some(a) = d.anchor else { return (false, empty, empty, 0u64) }
+    let full_src = if d.loaded { k2_def_source(read, d) } else { "" }
+    let pfx = d.prefix.to_u64()
+    let body_lo = if pfx <= full_src.len() && std.text.is_char_boundary(full_src, pfx) { pfx } else { 0u64 }
+    let stripped = full_src[body_lo..full_src.len()]
+    let item_file_lo = a.file_byte_lo.to_u64()
+    let span_hi = item_file_lo + (if stripped.len() > 0u64 { stripped.len() } else { 1u64 })
+    let span = NavSpan { lo: item_file_lo, hi: span_hi }
+
+    if d.tag == "impl" {
+        let stripped_bytes: [u8] = stripped
+        let sel: NavSpan = match nav_find_impl_keyword_span(stripped_bytes, 0u64, stripped_bytes.len()) {
+            .Some(kw) => nav_span_clamp(
+                NavSpan { lo: item_file_lo + kw.lo, hi: item_file_lo + kw.hi },
+                span,
+            )
+            .None => {
+                let head = blood.parse_item_name_span(stripped, "impl", .Ident)
+                let kw_lo = item_file_lo + head.head_lo
+                nav_span_clamp(NavSpan { lo: kw_lo, hi: kw_lo + 4u64 }, span)
+            }
+        }
+        return (true, span, sel, item_file_lo)
+    }
+
+    let name_kind: blood.ItemNameKind = if d.tag == "test" { .Quoted } else { .Ident }
+    let head = blood.parse_item_name_span(stripped, d.name.label, name_kind)
+    let sel: NavSpan = match head.name {
+        .Some(sp) => nav_span_clamp(
+            NavSpan { lo: item_file_lo + sp.lo.to_u64(), hi: item_file_lo + sp.hi.to_u64() },
+            span,
+        )
+        .None => {
+            let bytes: [u8] = stripped
+            let sig_lo = head.head_lo
+            let sig_hi = std.bytes.find_byte(bytes, sig_lo, bytes.len(), '\n')
+            if sig_hi > sig_lo {
+                nav_span_clamp(NavSpan { lo: item_file_lo + sig_lo, hi: item_file_lo + sig_hi }, span)
+            } else {
+                span
+            }
+        }
+    }
+    (true, span, sel, item_file_lo)
+}
+
+/// Maps a Blood `K2Def` package name & trust level to a SCIP `PackageCoord`.
+priv fn scip_pkg_coord(pkg: str, trust: blood.PackageTrust, pkg_versions: Map<str, str>) -> blood.scip.PackageCoord {
+    let ver: str = match pkg_versions.get_view_str(pkg) {
+        .Some(v) if v.len() > 0u64 => v.to_owned()
+        _ => if trust is blood.PackageTrust.Std | blood.PackageTrust.Compiler {
+            blood.BLOOD_VERSION.clone()
+        } else {
+            "."
+        }
+    }
+    let name: str = if pkg.len() > 0u64 { pkg.clone() } else { "." }
+    blood.scip.PackageCoord {
+        scheme: blood.scip.SCIP_SCHEME,
+        manager: blood.scip.SCIP_MANAGER,
+        name,
+        version: ver,
+    }
+}
+
+priv fn scip_kind_for_tag(tag: str, is_companion: bool, has_self_receiver: bool) -> blood.scip.SymbolKind {
+    match tag {
+        "struct" => .Struct
+        "enum" => .Enum
+        "trait" => .Trait
+        "service" => .Interface
+        "layer" => .Class
+        "bundle" => .Object
+        "refined" | "alias" => .TypeAlias
+        "const" => .Constant
+        "fn" => if is_companion {
+            if has_self_receiver { .Method } else { .StaticMethod }
+        } else {
+            .Function
+        }
+        "test" => .Function
+        "impl" => .Class
+        _ => .Unspecified
+    }
+}
+
+priv fn scip_syntax_kind_for_tag(tag: str, is_def: bool) -> blood.scip.SyntaxKind {
+    match tag {
+        "struct" | "enum" | "trait" | "service" | "layer" | "bundle" | "refined" | "alias" =>
+            .IdentifierType
+        "impl" => .Keyword
+        "const" => .IdentifierConstant
+        "fn" | "test" => if is_def { .IdentifierFunctionDefinition } else { .IdentifierFunction }
+        _ => .Identifier
+    }
+}
+
+priv fn scip_companion_has_self_receiver(d: K2Def, owner_name: str, read: K2Read) -> bool {
+    if !d.loaded { return false }
+    let .Fn { func } = d.def.kind else { return false }
+    if func.params.len() == 0u64 { return false }
+    let .Some(inner) = k2_peel_view_mut(d.def.types, k2_binder_ty_id(func.params[0].binder)) else { return false }
+    if inner >= d.def.types.len() { return false }
+    if d.def.types[inner] is .SelfType { return true }
+    let .Named { def, .. } = d.def.types[inner] else { return false }
+    let .Some(sid) = k2_slot_id(d, def) else { return false }
+    if read.by_id.get_cloned(sid) is .Some(row) && row < read.defs.len() {
+        let target = read.defs[row]
+        return target.name.label == owner_name && target.name.ns == d.name.ns && target.name.pkg == d.name.pkg
+    }
+    if read.by_id_names.get_view(sid) is .Some(disp) {
+        return disp == blood.declared_join(d.name.ns, owner_name)
+    }
+    false
+}
+
+priv fn scip_leaf_descriptor(tag: str, name: str) -> blood.scip.Descriptor {
+    match tag {
+        "struct" | "enum" | "trait" | "service" | "layer" | "bundle" | "refined" | "alias" | "impl" =>
+            .Type { name: name.clone() }
+        "fn" => .Method { name: name.clone() }
+        "const" => .Term { name: name.clone() }
+        _ => .Term { name: name.clone() }
+    }
+}
+
+priv fn scip_format_binder(d: K2Def, read: K2Read, b: std.meta.Binder, depth: u32) -> str {
+    match b {
+        .View { ty } => scip_format_ty_node(d, read, ty.id, depth)
+        .Mut { ty } => "mut ${scip_format_ty_node(d, read, ty.id, depth)}"
+        .Move { ty } => "move ${scip_format_ty_node(d, read, ty.id, depth)}"
+    }
+}
+
+/// Deterministically formats a `std.meta.TyNode` for collision-free `impl` SCIP symbols.
+priv fn scip_format_ty_node(d: K2Def, read: K2Read, ty_id: u64, depth: u32) -> str {
+    if depth >= 16u32 || ty_id >= d.def.types.len() { return "_" }
+    let next = depth + 1u32
+    match d.def.types[ty_id] {
+        .Unit => "()"
+        .Bool => "bool"
+        .Str | .Text { .. } => "str"
+        .Scalar { kind } => blood.codec.scalar_row(kind).spell.clone()
+        .Param { index } => "T$index"
+        .Named { def, args } => {
+            let base: str = match k2_slot_id(d, def) {
+                .Some(sid) => read.by_id_names.get_cloned(sid) ?? "_"
+                .None => "_"
+            }
+            if args.len() == 0u64 {
+                base
+            } else {
+                let parts: Vec<str> = [scip_format_ty_node(d, read, a.id, next) for a in args]
+                "$base<${std.text.join(parts, ",")}>"
+            }
+        }
+        .Variant { target, variant } => {
+            let base = match k2_slot_id(d, target) {
+                .Some(sid) => read.by_id_names.get_cloned(sid) ?? "_"
+                .None => "_"
+            }
+            "$base.$variant"
+        }
+        .Any { target } => {
+            let base = match k2_slot_id(d, target) {
+                .Some(sid) => read.by_id_names.get_cloned(sid) ?? "_"
+                .None => "_"
+            }
+            "any $base"
+        }
+        .Slice { elem } => "[${scip_format_ty_node(d, read, elem.id, next)}]"
+        .Array { elem, len } => "[${scip_format_ty_node(d, read, elem.id, next)};$len]"
+        .Buf { elem } => "buf<${scip_format_ty_node(d, read, elem.id, next)}>"
+        .Tuple { items } => {
+            let parts: Vec<str> = [scip_format_ty_node(d, read, it.id, next) for it in items]
+            "(${std.text.join(parts, ",")})"
+        }
+        .View { elem } => "view ${scip_format_ty_node(d, read, elem.id, next)}"
+        .Mut { elem } => "mut ${scip_format_ty_node(d, read, elem.id, next)}"
+        .Simd { lane, width } => "simd<${blood.codec.scalar_row(lane).spell},$width>"
+        .Fn { ty } => {
+            let parts: Vec<str> = [scip_format_binder(d, read, p, next) for p in ty.params]
+            let ret = scip_format_ty_node(d, read, ty.ret.id, next)
+            "fn(${std.text.join(parts, ",")})->$ret"
+        }
+        .Closure { ty } => {
+            let parts: Vec<str> = [scip_format_binder(d, read, p, next) for p in ty.params]
+            let ret = scip_format_ty_node(d, read, ty.ret.id, next)
+            "|${std.text.join(parts, ",")}|->$ret"
+        }
+        .ClosureFrom { ty, .. } => {
+            let parts: Vec<str> = [scip_format_binder(d, read, p, next) for p in ty.params]
+            let ret = scip_format_ty_node(d, read, ty.ret.id, next)
+            "|${std.text.join(parts, ",")}|->$ret from"
+        }
+        .SelfType => "Self"
+        .Emitted { item } => "emitted#$item"
+        .Other => "_"
+    }
+}
+
+priv fn scip_impl_trait_disambiguator(d: K2Def, read: K2Read) -> Option<str> {
+    if d.tag != "impl" || !d.loaded { return .None }
+    let .Impl { target, args, .. } = d.def.kind else { return .None }
+    let trait_name = match k2_slot_id(d, target) {
+        .Some(tid) => read.by_id_names.get_cloned(tid) ?? ""
+        .None => ""
+    }
+    if trait_name.len() == 0u64 { return .None }
+    if args.len() == 0u64 { return .Some(trait_name) }
+    let arg_parts: Vec<str> = [scip_format_ty_node(d, read, a.id, 0u32) for a in args]
+    .Some("$trait_name<${std.text.join(arg_parts, ",")}>")
+}
+
+priv fn scip_impl_symbol_text(d: K2Def, read: K2Read) -> Option<str> {
+    if d.tag != "impl" || !d.loaded { return .None }
+    let .Impl { self_type, .. } = d.def.kind else { return .None }
+    let trait_part = scip_impl_trait_disambiguator(d, read) ?? return .None
+    let self_part = scip_format_ty_node(d, read, self_type.id, 0u32)
+    if self_part.len() == 0u64 || self_part == "_" { return .None }
+    .Some("impl $trait_part for $self_part")
+}
+
+/// Formats the canonical SCIP symbol string, human `display_name`, and `is_companion` flag.
+///
+/// Private companions on a public type stay parented under that type (`Owner#member(rel).`)
+/// rather than inventing a phantom file-scoped type; private companions on a file-private type
+/// live under that private type's file-scoped symbol.
+priv fn scip_format_def_symbol(
+    d: K2Def,
+    read: K2Read,
+    pkg_versions: Map<str, str>,
+    priv_types: Set<str>,
+) -> (str, str, bool) {
+    let coord = scip_pkg_coord(d.name.pkg, d.trust, pkg_versions)
+    let descs: Vec<blood.scip.Descriptor> = []
+    blood.scip.push_namespace_descriptors(mut descs, d.name.ns)
+
+    let label = d.name.label
+    let rel = cli_path_key(d.path)
+
+    if d.tag == "test" {
+        if d.private && rel.len() > 0u64 {
+            descs.push(.Namespace { name: rel })
+        }
+        descs.push(.Method { name: label.clone(), disambiguator: "test" })
+        return (blood.scip.format_symbol(coord, descs.view_of()), label.clone(), false)
+    }
+
+    if d.tag == "impl" {
+        if d.private && rel.len() > 0u64 {
+            descs.push(.Namespace { name: rel })
+        }
+        let impl_name = scip_impl_symbol_text(d, read) ?? label.clone()
+        descs.push(.Type { name: impl_name.clone() })
+        return (blood.scip.format_symbol(coord, descs.view_of()), impl_name, false)
+    }
+
+    let is_companion = label.contains(".")
+    if is_companion {
+        let parts = label.split(".")
+        let n = parts.len()
+        if n >= 2u64 {
+            let owner_label = match k2_last_dot(label) {
+                .Some(dot_at) => label[0u64..dot_at]
+                .None => ""
+            }
+            let owner_is_priv = d.private
+                && rel.len() > 0u64
+                && priv_types.contains_str("${d.name.pkg}\n${d.name.ns}\n$owner_label\n$rel")
+            if owner_is_priv {
+                descs.push(.Namespace { name: rel.clone() })
+            }
+            for k in 0u64..(n - 1u64) {
+                if parts[k].len() > 0u64 {
+                    descs.push(.Type { name: parts[k].clone() })
+                }
+            }
+            let leaf = parts[n - 1u64].clone()
+            let disamb: str = if d.private && !owner_is_priv && rel.len() > 0u64 { rel } else { "" }
+            if d.tag == "fn" {
+                descs.push(.Method { name: leaf.clone(), disambiguator: disamb })
+            } else {
+                descs.push(scip_leaf_descriptor(d.tag, leaf))
+            }
+            return (blood.scip.format_symbol(coord, descs.view_of()), leaf, true)
+        }
+    }
+
+    if d.private && rel.len() > 0u64 {
+        descs.push(.Namespace { name: rel })
+    }
+    descs.push(scip_leaf_descriptor(d.tag, label))
+    (blood.scip.format_symbol(coord, descs.view_of()), label.clone(), false)
+}
+
+priv fn scip_field_symbol(owner_sym: str, field_name: str) -> str {
+    blood.scip.extend_symbol(owner_sym, .Term { name: field_name.clone() })
+}
+
+priv fn scip_variant_symbol(enum_sym: str, variant_name: str) -> str {
+    blood.scip.extend_symbol(enum_sym, .Term { name: variant_name.clone() })
+}
+
+priv fn scip_variant_field_symbol(enum_sym: str, variant_name: str, field_name: str) -> str {
+    let v_owner = scip_variant_symbol(enum_sym, variant_name)
+    blood.scip.extend_symbol(v_owner, .Term { name: field_name.clone() })
+}
+
+priv fn scip_op_symbol(owner_sym: str, op_name: str) -> str {
+    blood.scip.extend_symbol(owner_sym, .Method { name: op_name.clone() })
+}
+
+priv fn scip_impl_op_symbol(type_sym: str, op_name: str, trait_display: str) -> str {
+    blood.scip.extend_symbol(type_sym, .Method { name: op_name.clone(), disambiguator: trait_display.clone() })
+}
+
+priv fn scip_type_param_symbol(owner_sym: str, param_name: str) -> str {
+    blood.scip.extend_symbol(owner_sym, .TypeParameter { name: param_name.clone() })
+}
+
+priv fn scip_impl_trait_id(d: K2Def) -> Option<blood_core.DefId> {
+    if d.tag != "impl" || !d.loaded { return .None }
+    let .Impl { target, .. } = d.def.kind else { return .None }
+    k2_slot_id(d, target)
+}
+
+priv fn scip_refined_base_id(d: K2Def) -> Option<blood_core.DefId> {
+    if !d.loaded { return .None }
+    let .Refined { base, .. } = d.def.kind else { return .None }
+    if base.id >= d.def.types.len() { return .None }
+    let .Named { def, .. } = d.def.types[base.id] else { return .None }
+    k2_slot_id(d, def)
+}
+
+priv fn scip_symbol_info_for_entry(e: ScipDefEntry) -> blood.scip.SymbolInformation {
+    let docs: Vec<str> = []
+    let trimmed_doc = e.doc.trim()
+    if trimmed_doc.len() > 0u64 { docs.push(trimmed_doc.clone()) }
+    let sig_doc: Option<blood.scip.Signature> = if e.sig.trim().len() > 0u64 {
+        .Some(blood.scip.Signature { language: blood.scip.SCIP_LANGUAGE, text: e.sig.trim().clone() })
+    } else {
+        .None
+    }
+    let rels = e.relationships.clone()
+    blood.scip.sort_and_dedup_relationships(mut rels)
+    blood.scip.SymbolInformation {
+        symbol: e.scip_symbol.clone(),
+        documentation: move docs,
+        relationships: move rels,
+        kind: e.scip_kind,
+        display_name: e.display_name.clone(),
+        signature_documentation: move sig_doc,
+    }
+}
+
+/// Builds `ScipWorkspaceIndex` over `kept_rows`, resolving companion owners and cross-def
+/// SCIP relationships (`impl`, `layer`, `refined`).
+priv fn scip_build_workspace_index(
+    read: K2Read,
+    kept_rows: [u64],
+    target_set: Set<u64>,
+    upstream_pkgs: Set<str>,
+) -> ScipWorkspaceIndex {
+    let ix = ScipWorkspaceIndex {}
+    let sig_scratch = blood.parse_scratch_new()
+    let n_kept = kept_rows.len()
+    ix.defs = Vec.with_capacity(n_kept)
+    let by_pkg_ns_label: Map<str, u64> = Map.with_capacity(n_kept)
+    let priv_types = Set.new<str>()
+    for row in kept_rows {
+        let d = read.defs[row]
+        if d.private && (d.tag == "struct" || d.tag == "enum" || d.tag == "trait" || d.tag == "service" || d.tag == "layer" || d.tag == "refined" || d.tag == "alias") {
+            let rel = cli_path_key(d.path)
+            if rel.len() > 0u64 {
+                let _ = priv_types.insert("${d.name.pkg}\n${d.name.ns}\n${d.name.label}\n$rel")
+            }
+        }
+    }
+
+    for out_idx in 0u64..n_kept {
+        let row = kept_rows[out_idx]
+        let d = read.defs[row]
+        let rel = cli_path_key(d.path)
+        let is_up = upstream_pkgs.contains_str(d.name.pkg)
+        let is_target = target_set.contains(row)
+        let (scip_sym, disp_name, is_comp) = scip_format_def_symbol(d, read, read.pkg_versions, priv_types)
+        let owner_name: str = if is_comp {
+            match k2_last_dot(d.name.label) {
+                .Some(dot_at) => d.name.label[0u64..dot_at].clone()
+                .None => ""
+            }
+        } else { "" }
+        let has_self = is_comp && scip_companion_has_self_receiver(d, owner_name, read)
+        let scip_kind = scip_kind_for_tag(d.tag, is_comp, has_self)
+        let syn_kind = scip_syntax_kind_for_tag(d.tag, false)
+
+        let (sig, doc_text): (str, str) = if d.loaded && (is_target || is_up) {
+            let source = k2_def_source(read, d)
+            let s = extract_def_sig_with_scratch(
+                source, d.display, d.tag, k2_impl_target(read, d), mut sig_scratch,
+            )
+            (s, d.sidecar.docs.clone())
+        } else {
+            (d.display.clone(), "")
+        }
+
+        let (has_span, span, selection_span, item_file_lo) = scip_anchor_def(read, d, is_target && !is_up)
+
+        ix.row_to_def.insert(row, out_idx)
+        if !(d.id.hi == 0u64 && d.id.lo == 0u64) {
+            ix.id_to_def.insert(d.id, out_idx)
+        }
+        if rel.len() > 0u64 && !is_up {
+            ix.all_defs_by_path.push_entry<str, u64>(rel.clone(), out_idx)
+        }
+        if has_span && rel.len() > 0u64 {
+            ix.defs_by_path.push_entry<str, u64>(rel.clone(), out_idx)
+            if !is_up && !ix.pkg_by_path.contains_str(rel) {
+                ix.pkg_by_path.insert(rel.clone(), d.name.pkg.clone())
+                ix.trust_by_path.insert(rel.clone(), d.trust)
+            }
+        }
+        if d.tag == "struct" || d.tag == "enum" || d.tag == "trait" || d.tag == "service" || d.tag == "layer" || d.tag == "refined" || d.tag == "alias" {
+            by_pkg_ns_label.insert("${d.name.pkg}\n${d.name.ns}\n${d.name.label}", out_idx)
+        }
+
+        ix.defs.push(ScipDefEntry {
+            row,
+            pkg: d.name.pkg.clone(),
+            ns: d.name.ns.clone(),
+            label: d.name.label.clone(),
+            display: d.display.clone(),
+            rel,
+            tag: d.tag.clone(),
+            is_private: d.private,
+            is_upstream: is_up,
+            is_test: d.tag == "test" || q_is_test_file(d.path),
+            is_companion: is_comp,
+            has_self_receiver: has_self,
+            has_span,
+            span,
+            selection_span,
+            item_file_lo,
+            sig,
+            doc: doc_text,
+            scip_symbol: scip_sym,
+            scip_kind,
+            syntax_kind: syn_kind,
+            display_name: disp_name,
+        })
+    }
+
+    // Link companion functions (`Point.sum`) to their owning type (`Point`) so static calls
+    // (`Point.sum(p)`) emit occurrences on BOTH the receiver type and the companion method.
+    for out_idx in 0u64..ix.defs.len() {
+        let e = ix.defs[out_idx]
+        if !e.is_companion { continue }
+        if k2_last_dot(e.label) is .Some(dot_at) {
+            let owner_label = e.label[0u64..dot_at]
+            if by_pkg_ns_label.get_cloned_str("${e.pkg}\n${e.ns}\n$owner_label") is .Some(oi) {
+                ix.defs[out_idx].owner_def = .Some(oi)
+            }
+        }
+    }
+
+    // Populate cross-definition SCIP Relationships (`impl`, `layer`, `refined`).
+    for out_idx in 0u64..ix.defs.len() {
+        let row = ix.defs[out_idx].row
+        let d = read.defs[row]
+        if !d.loaded { continue }
+        match d.def.kind {
+            .Impl { .. } => {
+                let trait_di: Option<u64> = match scip_impl_trait_id(d) {
+                    .Some(tid) => ix.id_to_def.get_cloned(tid)
+                    .None => .None
+                }
+                let type_di: Option<u64> = match k2_impl_target_id(d) {
+                    .Some(sid) => ix.id_to_def.get_cloned(sid)
+                    .None => .None
+                }
+                if trait_di is .Some(tr_i) {
+                    let trait_sym = ix.defs[tr_i].scip_symbol.clone()
+                    ix.defs[out_idx].relationships.push(blood.scip.Relationship {
+                        symbol: trait_sym.clone(),
+                        is_implementation: true,
+                    })
+                    if type_di is .Some(ty_i)
+                        && !ix.defs[ty_i].is_upstream
+                        && read.defs[ix.defs[ty_i].row].name.pkg == d.name.pkg
+                    {
+                        ix.defs[ty_i].relationships.push(blood.scip.Relationship {
+                            symbol: trait_sym,
+                            is_implementation: true,
+                        })
+                    }
+                }
+            }
+            .Layer { targets, .. } => {
+                for t in targets {
+                    if k2_slot_id(d, t) is .Some(sid) {
+                        if ix.id_to_def.get_cloned(sid) is .Some(svc_i) {
+                            ix.defs[out_idx].relationships.push(blood.scip.Relationship {
+                                symbol: ix.defs[svc_i].scip_symbol.clone(),
+                                is_implementation: true,
+                            })
+                        }
+                    }
+                }
+            }
+            .Refined { .. } => {
+                if scip_refined_base_id(d) is .Some(bid) {
+                    if ix.id_to_def.get_cloned(bid) is .Some(base_i) {
+                        ix.defs[out_idx].relationships.push(blood.scip.Relationship {
+                            symbol: ix.defs[base_i].scip_symbol.clone(),
+                            is_type_definition: true,
+                        })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    ix
+}
