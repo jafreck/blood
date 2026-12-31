@@ -23,6 +23,7 @@ fn k2_open_for(cmd: Command) -> K2Open {
     match cmd {
         Command.Show { mode, .. } =>
             if mode is ShowMode.Expanded { K2Open.Full } else { K2Open.Lazy }
+        Command.Scip { .. } => K2Open.Lazy
         Command.Query { cmd: q } => match q {
             QueryCmd.Map { req } => if k2_map_sig_only(req) { K2Open.Lazy } else { K2Open.Full }
             QueryCmd.Defs { .. } => K2Open.Lazy

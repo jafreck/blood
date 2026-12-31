@@ -55,7 +55,7 @@ pub fn perf_flag_takes_value(verb: str, tok: str) -> bool {
         "--slot" => true
         "--db" | "--store-branch" | "--color" | "--format" | "--self-profile-trace" => true
         "--emit" | "--opt" | "--lto" | "--pgo" | "--trap" | "--emit-header" | "--rt-prefix" | "--state-type" | "--wasm-stack-size" | "--std-store" => verb == "build"
-        "-o" => verb == "build" || verb == "rewrite"
+        "-o" => verb == "build" || verb == "rewrite" || verb == "scip"
         "--timeout" | "--skip-tag" | "--seed" | "--seeds" | "--fuzz" | "--engine" | "--replay" | "--slowest" | "--trials" | "--shrink-probes" | "--vm-max-bytes" | "--verdicts-in" | "--verdicts-out" | "--verdict-spot-check" | "--verdict-spot-seed" | "--verdict-salt" => verb == "test"
         "--tag" => verb == "test" || verb == "pkg"
         "--name" => verb == "pkg" || verb == "new"

@@ -1508,6 +1508,10 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--target" { return ["run", "--target", "x86_64-unknown-linux-gnu"] }
         return ["run", flag.clone()]
     }
+    if verb == "scip" {
+        if flag == "-o" { return ["scip", "-o", "out.scip"] }
+        return ["scip", flag.clone()]
+    }
     [verb.clone(), flag.clone()]
 }
 
@@ -3558,7 +3562,7 @@ test "cli_parse: NoStore verbs refuse and hide globals they do not honor" {
     assert rw_ok.db == "x" && rw_ok.db_explicit && rw_ok.db_from_flag && !rw_ok.frozen && !rw_ok.read_only_store
 }
 
-test "cli_parse: --read-only-store is accepted on the 11 store verbs and independent of --frozen" {
+test "cli_parse: --read-only-store is accepted on the 12 store verbs and independent of --frozen" {
     let accepted: Vec<(str, Vec<str>)> = [
         ("cache", ["cache", "prune"]),
         ("load", ["load", "."]),
@@ -3571,6 +3575,7 @@ test "cli_parse: --read-only-store is accepted on the 11 store verbs and indepen
         ("run", ["run", "app.main"]),
         ("profile", ["profile", "app.main"]),
         ("map", ["map"]),
+        ("scip", ["scip"]),
     ]
     let count: u64 = 0
     for sp in VERB_SPECS {
@@ -3596,16 +3601,14 @@ test "cli_parse: --read-only-store is accepted on the 11 store verbs and indepen
     assert pa(["test", "--read-only-store", "--read-only-store"])?.read_only_store
     assert !scan_disables_toolchain_install(["--read-only-store", "check"])
     assert scan_disables_toolchain_install(["--frozen", "check"])
-    let pkg_err = try { let _ = pa(["--read-only-store", "pkg", "lock"])?; "" } catch {
-        CliError.BadOperand { want, .. } => want
-        _ => ""
+    assert match (try pa(["--read-only-store", "pkg", "lock"])) {
+        .Err(CliError.BadOperand { want, .. }) => want == "--read-only-store cannot be used with `pkg` because it does not support a read-only store"
+        _ => false
     }
-    assert pkg_err == "--read-only-store cannot be used with `pkg` because it does not support a read-only store"
-    let new_err = try { let _ = pa(["--frozen", "new", "."])?; "" } catch {
-        CliError.BadOperand { want, .. } => want
-        _ => ""
+    assert match (try pa(["--frozen", "new", "."])) {
+        .Err(CliError.BadOperand { want, .. }) => want == "--frozen cannot be used with `new` because it does not support frozen mode"
+        _ => false
     }
-    assert new_err == "--frozen cannot be used with `new` because it does not support frozen mode"
 }
 
 test "cli_parse: test hides and refuses --store-branch" {

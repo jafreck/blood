@@ -1633,6 +1633,7 @@ pub fn qv2_read_run(inv: CliInvocation, root: str, mut lib: QueryStd, identity: 
             _ => k2_exec_show_many(mut read, names, mode, fmt)
         }
         Command.Query { cmd } => k2_exec_query(mut read, cmd, fmt)
+        Command.Scip { req } => k2_exec_scip(mut read, req, inv, fmt)
         _ => return blood.diag.Rendered { text: "error: this verb is not a read command\n", code: 2u8 }
     }
     k2_label_catalog_slot(slot, fmt, move out)

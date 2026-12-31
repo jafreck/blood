@@ -47,14 +47,19 @@ fn k2_read_warm_ok(inv: CliInvocation, lib: QueryStd) -> bool {
 fn k2_read_cmd_ok(cmd: Command) -> bool {
     match cmd {
         Command.Show { .. } => true
+        Command.Scip { .. } => true
         Command.Query { cmd: q } => q is QueryCmd.Map { .. } || q is QueryCmd.Defs { .. }
         _ => false
     }
 }
 
+priv fn k2_needs_frozen_sites(cmd: Command) -> bool {
+    cmd is Command.Scip { .. }
+}
+
 /// Completes a frozen `--read-only-store` preparation over an already-opened `owner` session and
-/// configured `request`, restoring `ImportSites` and recorded source digests when `restore_sites`
-/// is true. Shared by `qv2_prepare` and `k2_read_prepare_frozen`.
+/// configured `request`, restoring `ImportSites` and recorded source digests when required by
+/// `cmd`. Shared by `qv2_prepare` and `k2_read_prepare_frozen`.
 priv enum K2FrozenPrepareError {
     NoCatalog
     MissingSites
@@ -63,7 +68,7 @@ priv enum K2FrozenPrepareError {
 
 priv fn k2_prepare_frozen_from_owner(
     move owner: blood.store_v2.Session,
-    restore_sites: bool,
+    cmd: Command,
     root: str,
     branch: str,
     lib: QueryStd,
@@ -76,7 +81,7 @@ priv fn k2_prepare_frozen_from_owner(
     ) else {
         fail K2FrozenPrepareError.NoCatalog
     }
-    let (sites, captured_paths, captured_digests): (ImportSites, Vec<str>, Vec<blood_core.ContentDigest>) = if restore_sites {
+    let (sites, captured_paths, captured_digests): (ImportSites, Vec<str>, Vec<blood_core.ContentDigest>) = if k2_needs_frozen_sites(cmd) {
         let .Some(restored) = k2_frozen_restore_sites(
             request.cache_dir, cur_pin, request, catalog_slot, catalog.declarations.view_of(),
         ) else {
@@ -123,7 +128,7 @@ fn k2_read_prepare_frozen(inv: CliInvocation, root: str, mut lib: QueryStd, iden
     if lib.paths.len() != 0 { request.upstream = .Some(lib.key) }
     request.scope = qv2_scope(inv.cmd, program, lib.packages, request.upstream)
     qv2_pkg_parameters(program.names, program.pkgs, lib.packages, mut request)
-    (try k2_prepare_frozen_from_owner(move owner, false, root, inv.branch, lib, move request, program.versions)).ok()
+    (try k2_prepare_frozen_from_owner(move owner, inv.cmd, root, inv.branch, lib, move request, program.versions)).ok()
 }
 
 /// Read-only restoration of `ImportSites` (item anchors, snippets, and expression source maps)

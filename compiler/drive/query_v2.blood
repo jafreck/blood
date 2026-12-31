@@ -27,6 +27,7 @@ pub fn query_v2_validate(inv: CliInvocation) -> QueryAdmission {
         // Apple app targets. Its own refusals are the build's.
         Command.Build { .. } => QueryAdmission.Admitted
         Command.Show { .. } => QueryAdmission.Admitted
+        Command.Scip { .. } => QueryAdmission.Admitted
         Command.Query { cmd } => match cmd {
             QueryCmd.Defs { .. } | QueryCmd.Map { .. } => QueryAdmission.Admitted
         }
@@ -559,7 +560,7 @@ pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
     let std_cache = lib.pack_path(request.mode)
     let stats = StatCacheV3 {}
     let store_dir = k2_store_dir(db)
-    let reading = cmd is .Show { .. } || cmd is .Query { .. }
+    let reading = cmd is .Show { .. } || cmd is .Query { .. } || cmd is .Scip { .. }
     let policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen() }
         else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(request.mode)) }
     // `--frozen` never creates a store and never stages working-tree bytes: it reads the accepted
@@ -606,7 +607,7 @@ pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
     if frozen_read {
         let prepared = try {
             let (prep, _) = k2_prepare_frozen_from_owner(
-                move owner, false, root, branch, lib, move request, program.versions,
+                move owner, cmd, root, branch, lib, move request, program.versions,
             )?
             move prep
         } catch {

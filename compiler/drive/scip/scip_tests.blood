@@ -1,0 +1,931 @@
+/// End-to-end tests for `blood scip` CLI parsing, compiler-native `Check` + `RefSite` indexing,
+/// semantic invariant verification, and `protoc` outside-judge wire verification.
+namespace blood.drive
+
+priv fn scip_test_run_with_lib(
+    root: str,
+    db: str,
+    args: Vec<str>,
+    fmt: blood.diag.RenderFormat,
+    mut lib: QueryStd,
+    id: blood.emit.BinaryIdentity,
+) -> (blood.diag.Rendered, blood.scip.Index)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { CliError, std.sys.IoError }
+{
+    let parsed = parse_args(args, db, fmt)?
+    let inv = CliInvocation { db: db.clone(), db_explicit: true, format: fmt, ..parsed }
+    let prof = blood.drive_core.RunProfile.off()
+    let out_path: str = match inv.cmd {
+        Command.Scip { req } => req.out.clone()
+        _ => ""
+    }
+    let rendered = qv2_read_run(inv, root, mut lib, id, mut prof)
+    if rendered.code != 0u8 || out_path.len() == 0u64 {
+        return (rendered, blood.scip.Index {})
+    }
+    let raw = std.sys.Fs.read(out_path)?
+    let .Some(idx) = blood.scip.decode_index(raw.view_of()) else {
+        assert false
+        return (rendered, blood.scip.Index {})
+    }
+    (rendered, idx)
+}
+
+priv fn scip_test_run(
+    root: str,
+    db: str,
+    args: Vec<str>,
+    fmt: blood.diag.RenderFormat,
+) -> (blood.diag.Rendered, blood.scip.Index)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { CliError, blood.emit.EmitFault, std.sys.IoError }
+{
+    let lib = QueryStd {}
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 41, b: 42, c: 43, d: 44 }, "")?
+    scip_test_run_with_lib(root, db, args, fmt, mut lib, id)?
+}
+
+priv fn scip_assert_valid(idx: blood.scip.Index, raw: [u8]) needs { std.sys.Fs, std.sys.Process } {
+    let issues = blood.scip.verify_index(idx)
+    if issues.len() != 0u64 {
+        assert issues[0].message == ""
+    }
+    assert issues.len() == 0u64
+    assert raw.len > 0u64
+    if blood.scip.protoc_decode_index(raw) is .Some(pres) {
+        match pres {
+            .Ok(tp) => {
+                assert tp.contains("name: \"blood\"")
+                assert !tp.contains("\n  range:")
+            }
+            .Err(err) => assert err == ""
+        }
+    }
+}
+
+priv fn scip_doc_has_exact_occ(
+    doc: blood.scip.Document,
+    sym: str,
+    want_role: i32,
+    want_range: blood.scip.Range,
+    want_syntax: blood.scip.SyntaxKind,
+    want_enc: Option<blood.scip.Range>,
+) -> bool {
+    for o in doc.occurrences {
+        if o.symbol != sym { continue }
+        if (o.symbol_roles & want_role) != want_role { continue }
+        if o.range != want_range { continue }
+        if o.syntax_kind != want_syntax { continue }
+        if want_enc is .Some(enc) && o.enclosing_range != .Some(enc) { continue }
+        return true
+    }
+    false
+}
+
+priv fn scip_doc_has_occ(doc: blood.scip.Document, sym: str, want_role: i32) -> bool {
+    for o in doc.occurrences {
+        if o.symbol == sym && (o.symbol_roles & want_role) == want_role {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scip_doc_has_local_occ(doc: blood.scip.Document, want_role: i32) -> bool {
+    for o in doc.occurrences {
+        if o.symbol.starts_with("local ") && (o.symbol_roles & want_role) == want_role {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scip_doc_has_sym_rel(doc: blood.scip.Document, sym: str, rel_sym: str, want_impl: bool) -> bool {
+    for s in doc.symbols {
+        if s.symbol != sym { continue }
+        for r in s.relationships {
+            if r.symbol == rel_sym && (!want_impl || r.is_implementation) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn scip_doc_has_local_sym(
+    doc: blood.scip.Document,
+    name: str,
+    want_kind: blood.scip.SymbolKind,
+    want_encl: str,
+) -> bool {
+    for s in doc.symbols {
+        if !s.symbol.starts_with("local ") { continue }
+        if s.display_name == name && s.kind == want_kind && s.enclosing_symbol == want_encl {
+            return true
+        }
+    }
+    false
+}
+
+test "blood scip CLI parses defaults, flags, and rejects removed non-standard flags" {
+    let parsed = parse_args(["scip"], ".blood/db", .Compact)?
+    let Command.Scip { req } = parsed.cmd else { assert false; return }
+    assert req.out == "index.scip"
+    assert !req.include_text
+    assert req.paths.len() == 0u64
+
+    let custom = parse_args(
+        ["scip", "src/", "-o", "out.scip", "--include-text"],
+        ".blood/db",
+        .Compact,
+    )?
+    let Command.Scip { req: r2 } = custom.cmd else { assert false; return }
+    assert r2.out == "out.scip"
+    assert r2.include_text
+    assert r2.paths.len() == 1u64 && r2.paths[0] == "src"
+
+    assert (try parse_args(["scip", "--verify"], ".blood/db", .Compact)) is .Err(_)
+    assert (try parse_args(["scip", "--no-external-symbols"], ".blood/db", .Compact)) is .Err(_)
+    assert (try parse_args(["scip", "--range-encoding", "typed"], ".blood/db", .Compact)) is .Err(_)
+}
+
+test "blood scip indexes structs, enums, traits, impls, services, layers, companions, locals, and cross-file refs" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-e2e")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_file = "$dir/index.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"demo\"\n    entry: \"demo.run\"\n}\n",
+        ))?
+
+        let types_src = "namespace demo\n\n/// A 2D point.\npub struct Point {\n    pub x: i64\n    pub y: i64\n}\n\n/// Shape state.\npub enum Status {\n    Idle\n    Moved { dx: i64 }\n}\n\n/// Printable behavior.\npub trait Label {\n    fn label(p: Self) -> i64\n}\n\nimpl Label for Point {\n    fn label(p: Self) -> i64 {\n        p.x + p.y\n    }\n}\n\n/// Companion helper.\npub fn Point.sum(p: Point) -> i64 {\n    p.x + p.y\n}\n\npriv fn Point.secret_x(p: Point) -> i64 {\n    p.x\n}\n\npub fn Point.origin() -> Point {\n    Point { x: 0, y: 0 }\n}\n\npub service Clock {\n    fn now() -> i64\n}\n\npub service Counter {\n    fn next() -> i64\n}\n\npub layer FixedClock: Clock {\n    fn now() -> i64 { 42 }\n}\n\npub layer DualLayer: Clock, Counter {\n    fn now() -> i64 { 1 }\n    fn next() -> i64 { 2 }\n}\n\npub const ORIGIN_X: i64 = 0\n\npriv fn pkg_secret() -> i64 { 7 }\n"
+        std.sys.Fs.write("$proj/src/types.blood", std.bytes.of_str(types_src))?
+
+        let main_src = "namespace demo\n\npub fn generic_label<T: Label>(v: T) -> i64 {\n    v.label()\n}\n\npub fn run() -> i64 needs { Clock } {\n    let p = Point { x: ORIGIN_X, y: 3 }\n    let q: Point = .origin()\n    let _st = Status.Moved { dx: 1 }\n    let lit_sum = Point { x: 1, y: 2 }.sum()\n    let static_sum = Point.sum(q)\n    let acc: i64 = p.sum() + pkg_secret() + lit_sum + static_sum + generic_label(p)\n    acc = acc + p.label() + Clock.now()\n    acc\n}\n"
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(main_src))?
+
+        let (rendered, idx) = scip_test_run(
+            proj,
+            db,
+            ["scip", "-o", out_file.clone(), "--include-text"],
+            .Json,
+        )?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+        assert rendered.text.contains("\"ok\":true")
+
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+
+        assert idx.metadata is .Some(m) && m.tool_info is .Some(ti) && ti.name == "blood"
+        assert idx.documents.len() == 2u64
+        assert idx.documents[0].relative_path == "src/main.blood"
+        assert idx.documents[1].relative_path == "src/types.blood"
+
+        let main_doc = idx.documents[0]
+        let types_doc = idx.documents[1]
+        assert main_doc.text == main_src
+        assert types_doc.text == types_src
+
+        let pfx = "scip-blood blood demo 0.1.0 demo/"
+        assert scip_doc_has_occ(types_doc, "${pfx}Point#", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}Point#x.", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}Status#", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}Status#Moved.", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}Label#", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}Label#label().", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}Point#sum().", blood.scip.ROLE_DEFINITION)
+        // Private companion on a public type stays parented under `Point#` with file disambiguator.
+        assert scip_doc_has_occ(types_doc, "${pfx}Point#secret_x(src$2ftypes$2eblood).", blood.scip.ROLE_DEFINITION)
+        // `namespace demo` header emits `IdentifierNamespace`.
+        assert scip_doc_has_exact_occ(types_doc, pfx, blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(0, 10, 14), .IdentifierNamespace, .None)
+        // `Self` type refs in trait & impl emit `Label#` and `Point#`, and receivers emit `SelfParameter`.
+        assert scip_doc_has_exact_occ(types_doc, "${pfx}Label#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(16, 16, 20), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(types_doc, "${pfx}Point#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(20, 16, 20), .IdentifierType, .None)
+        assert scip_doc_has_local_sym(types_doc, "p", .SelfParameter, "${pfx}Point#sum().")
+        assert scip_doc_has_local_sym(types_doc, "p", .SelfParameter, "${pfx}Label#label().")
+        assert scip_doc_has_occ(types_doc, "${pfx}Point#origin().", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}Clock#", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}FixedClock#", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}ORIGIN_X.", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(types_doc, "${pfx}`src/types.blood`/pkg_secret().", blood.scip.ROLE_DEFINITION)
+
+        // Relationships: `Point#` implements `Label#`, `FixedClock#` implements `Clock#`, and
+        // multi-service `DualLayer` methods only relate to the service that actually declares them.
+        assert scip_doc_has_sym_rel(types_doc, "${pfx}Point#", "${pfx}Label#", true)
+        assert scip_doc_has_sym_rel(types_doc, "${pfx}FixedClock#", "${pfx}Clock#", true)
+        assert scip_doc_has_sym_rel(types_doc, "${pfx}DualLayer#now().", "${pfx}Clock#now().", true)
+        assert !scip_doc_has_sym_rel(types_doc, "${pfx}DualLayer#now().", "${pfx}Counter#now().", true)
+        assert scip_doc_has_sym_rel(types_doc, "${pfx}DualLayer#next().", "${pfx}Counter#next().", true)
+        assert !scip_doc_has_sym_rel(types_doc, "${pfx}DualLayer#next().", "${pfx}Clock#next().", true)
+
+        // Cross-file refs, implicit leading-dot companion `.origin()`, generic trait-bound `v.label()`,
+        // static companion `Point.sum(q)` emitting BOTH `Point#` and `Point#sum().`, and locals.
+        assert scip_doc_has_occ(main_doc, "${pfx}run().", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(main_doc, "${pfx}Point#", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}Point#origin().", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}Status#", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}Status#Moved.", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}Label#label().", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}Clock#", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}Clock#now().", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}ORIGIN_X.", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}Point#sum().", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(main_doc, "${pfx}`src/types.blood`/pkg_secret().", blood.scip.ROLE_READ_ACCESS)
+        // Line 3: generic trait-bound `v.label()` inside `generic_label<T: Label>`.
+        assert scip_doc_has_exact_occ(main_doc, "${pfx}Label#label().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(3, 6, 11), .IdentifierFunction, .Some(blood.scip.Range.single(3, 4, 13)))
+        // Line 8: implicit leading-dot companion call `let q: Point = .origin()`.
+        assert scip_doc_has_exact_occ(main_doc, "${pfx}Point#origin().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(8, 20, 26), .IdentifierFunction, .Some(blood.scip.Range.single(8, 19, 28)))
+        // Line 11: static companion call `Point.sum(q)` emits BOTH `Point#` and `Point#sum().`.
+        assert scip_doc_has_exact_occ(main_doc, "${pfx}Point#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(11, 21, 26), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(main_doc, "${pfx}Point#sum().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(11, 27, 30), .IdentifierFunction, .Some(blood.scip.Range.single(11, 21, 33)))
+        assert scip_doc_has_local_occ(main_doc, blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_local_occ(main_doc, blood.scip.ROLE_WRITE_ACCESS)
+        assert scip_doc_has_local_occ(main_doc, blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_local_sym(main_doc, "_st", .Variable, "${pfx}run().")
+    }
+}
+
+test "blood --read-only-store scip restores frozen anchors and fails closed on drift or missing cache" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-readonly")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_ro = "$dir/ro.scip"
+        let out_drift = "$dir/drift.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"demo\"\n    entry: \"demo.main\"\n}\n",
+        ))?
+        let src = "namespace demo\n\npub struct Box {\n    pub v: i64\n}\n\npub fn main() -> i64 {\n    let b = Box { v: 1 }\n    b.v\n}\n"
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(src))?
+
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 41, b: 42, c: 43, d: 44 }, "")?
+        let chk_parsed = parse_args(["check"], db, .Compact)?
+        let chk_inv = CliInvocation { db: db.clone(), db_explicit: true, format: .Compact, ..chk_parsed }
+        let chk_res = qv2_run(chk_inv, proj, mut lib, id, mut prof)?
+        assert chk_res.code == 0u8
+
+        let (ro_res, ro_idx) = scip_test_run(proj, db, ["--read-only-store", "scip", "-o", out_ro.clone()], .Compact)?
+        if ro_res.code != 0u8 { assert ro_res.text == "" }
+        assert ro_res.code == 0u8
+        let ro_raw = std.sys.Fs.read(out_ro)?
+        scip_assert_valid(ro_idx, ro_raw.view_of())
+        assert ro_idx.documents.len() == 1u64
+        let pfx = "scip-blood blood demo 0.1.0 demo/"
+        assert scip_doc_has_occ(ro_idx.documents[0], "${pfx}Box#", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(ro_idx.documents[0], "${pfx}Box#", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(ro_idx.documents[0], "${pfx}main().", blood.scip.ROLE_DEFINITION)
+
+        // Also verify `--read-only-store scip` against a staged-only store (`load --stage-only .`).
+        let db_staged = "$dir/db-staged"
+        let out_staged = "$dir/staged.scip"
+        let st_parsed = parse_args(["load", "--stage-only", "."], db_staged, .Compact)?
+        let st_inv = CliInvocation { db: db_staged.clone(), db_explicit: true, format: .Compact, ..st_parsed }
+        let st_res = qv2_run(st_inv, proj, mut lib, id, mut prof)?
+        assert st_res.code == 0u8
+        let (ro_staged, st_idx) = scip_test_run(proj, db_staged, ["--read-only-store", "scip", "-o", out_staged.clone()], .Compact)?
+        if ro_staged.code != 0u8 { assert ro_staged.text == "" }
+        assert ro_staged.code == 0u8
+        let st_raw = std.sys.Fs.read(out_staged)?
+        scip_assert_valid(st_idx, st_raw.view_of())
+        assert st_idx.documents.len() == 1u64
+        assert scip_doc_has_occ(st_idx.documents[0], "${pfx}Box#", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(st_idx.documents[0], "${pfx}Box#", blood.scip.ROLE_READ_ACCESS)
+
+        // Remove the presentation cache from `db_staged`; `--read-only-store scip` must fail closed.
+        let out_missing = "$dir/missing-cache.scip"
+        std.os.remove_all("$db_staged/k2-cache/presentations-v2")?
+        let (missing_res, _) = scip_test_run(proj, db_staged, ["--read-only-store", "scip", "-o", out_missing.clone()], .Compact)?
+        assert missing_res.code != 0u8
+
+        // Mutate the file on disk without updating the store; `--read-only-store scip` must fail closed.
+        let drifted = "namespace demo\n\n// shifted\npub struct Box {\n    pub v: i64\n}\n\npub fn main() -> i64 {\n    let b = Box { v: 1 }\n    b.v\n}\n"
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(drifted))?
+        let (drift_res, _) = scip_test_run(proj, db, ["--read-only-store", "scip", "-o", out_drift.clone()], .Compact)?
+        assert drift_res.code != 0u8
+        assert drift_res.text.contains("changed on disk")
+    }
+}
+
+test "blood scip emits field writes on mut receivers, implicit pattern fields, unused locals, type-param refs, and member docs" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-rich")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_file = "$dir/index.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"demo\"\n    entry: \"demo.main\"\n}\n",
+        ))?
+        let src = "namespace demo\n\n/// Generic holder.\npub struct Box<T> {\n    /// Inner value.\n    pub value: T\n}\n\npub struct Holder {\n    pub inner: Box<i64>\n}\n\npub fn Box.bump(mut b: Box<i64>) {\n    b.value = b.value + 1\n}\n\npub fn id<T>(x: T) -> T { x }\n\npub fn unused_binders(unused_param: i64) -> i64 {\n    let unused_local: i64 = 9\n    0\n}\n\npub enum Step {\n    /// Not moving.\n    Idle\n    /// Shifted.\n    Moved { dx: i64 }\n}\n\npub fn step_or_idle(flag: bool) -> Step {\n    if flag { .Moved { dx: 5 } } else { .Idle }\n}\n\npub fn main() -> i64 {\n    let value = id<i64>(1)\n    let h = Holder { inner: Box { value } }\n    h.inner.bump()\n    let st = step_or_idle(true)\n    let delta = match st {\n        .Idle => 0\n        .Moved { dx: shift } => shift\n    }\n    let short_delta = match st {\n        .Idle => 0\n        .Moved { dx } => dx\n    }\n    h.inner.value + delta + short_delta + unused_binders(0)\n}\n"
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(src))?
+
+        let (rendered, idx) = scip_test_run(proj, db, ["scip", "-o", out_file.clone()], .Compact)?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+        assert idx.documents.len() == 1u64
+        let doc = idx.documents[0]
+        let pfx = "scip-blood blood demo 0.1.0 demo/"
+
+        assert scip_doc_has_occ(doc, "${pfx}Box#[T]", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc, "${pfx}Box#[T]", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(doc, "${pfx}id().[T]", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc, "${pfx}id().[T]", blood.scip.ROLE_READ_ACCESS)
+
+        assert scip_doc_has_occ(doc, "${pfx}Box#value.", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc, "${pfx}Box#value.", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(doc, "${pfx}Box#value.", blood.scip.ROLE_WRITE_ACCESS)
+        assert scip_doc_has_occ(doc, "${pfx}Holder#inner.", blood.scip.ROLE_WRITE_ACCESS)
+        assert scip_doc_has_occ(doc, "${pfx}Holder#inner.", blood.scip.ROLE_READ_ACCESS)
+
+        assert scip_doc_has_occ(doc, "${pfx}Step#Idle.", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(doc, "${pfx}Step#Moved.", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(doc, "${pfx}Step#Moved.dx.", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_local_sym(doc, "shift", .Variable, "${pfx}main().")
+        assert scip_doc_has_local_sym(doc, "dx", .Variable, "${pfx}main().")
+
+        assert scip_doc_has_local_sym(doc, "unused_param", .Parameter, "${pfx}unused_binders().")
+        assert scip_doc_has_local_sym(doc, "unused_local", .Variable, "${pfx}unused_binders().")
+        assert scip_doc_has_local_sym(doc, "delta", .Variable, "${pfx}main().")
+
+        let found_field_doc = false
+        let found_variant_doc = false
+        for s in doc.symbols {
+            if s.symbol == "${pfx}Box#value." && s.documentation.len() > 0u64 && s.documentation[0].contains("Inner value.") && s.signature_documentation is .Some(_) {
+                found_field_doc = true
+            }
+            if s.symbol == "${pfx}Step#Idle." && s.documentation.len() > 0u64 && s.documentation[0].contains("Not moving.") {
+                found_variant_doc = true
+            }
+        }
+        assert found_field_doc
+        assert found_variant_doc
+    }
+}
+
+test "blood scip disambiguates sibling priv items, generic/primitive impls, and reads manifest versions" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-disamb")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_file = "$dir/index.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"demo\"\n    version: \"0.4.2\"\n    entry: \"demo.main\"\n}\n",
+        ))?
+        std.sys.Fs.write("$proj/src/a.blood", std.bytes.of_str(
+            "namespace demo\n\npriv fn helper_a() -> i64 { 1 }\npub fn from_a() -> i64 { helper_a() }\ntest \"smoke a\" { let _ = from_a() }\n",
+        ))?
+        std.sys.Fs.write("$proj/src/b.blood", std.bytes.of_str(
+            "namespace demo\n\npriv fn helper_b() -> i64 { 2 }\npub fn from_b() -> i64 { helper_a() + helper_b() }\ntest \"smoke b\" { let _ = from_b() }\n",
+        ))?
+        std.sys.Fs.write("$proj/src/impls.blood", std.bytes.of_str(
+            "namespace demo\n\npub struct Target { pub v: i64 }\npub trait Conv<T> { fn conv(x: Self, y: T) -> i64 }\npub trait Tag { fn tag(x: Self) -> i64 }\n\nimpl Conv<i64> for Target { fn conv(x: Target, y: i64) -> i64 { x.v + y } }\nimpl Conv<u64> for Target { fn conv(x: Target, y: u64) -> i64 { x.v } }\nimpl Conv<fn(i64) -> i64> for Target { fn conv(x: Target, y: fn(i64) -> i64) -> i64 { y(x.v) } }\nimpl Conv<(i64, u64)> for Target { fn conv(x: Target, y: (i64, u64)) -> i64 { x.v + y.0 } }\nimpl Tag for i64 { fn tag(x: i64) -> i64 { x } }\nimpl Tag for u64 { fn tag(x: u64) -> i64 { 0 } }\n\npub fn main() -> i64 { from_a() + from_b() }\n",
+        ))?
+
+        let (rendered, idx) = scip_test_run(proj, db, ["scip", "-o", out_file.clone()], .Compact)?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+        assert idx.documents.len() == 3u64
+
+        let doc_a = idx.documents[0]
+        let doc_b = idx.documents[1]
+        let doc_impls = idx.documents[2]
+        assert doc_a.relative_path == "src/a.blood"
+        assert doc_b.relative_path == "src/b.blood"
+        assert doc_impls.relative_path == "src/impls.blood"
+        assert scip_doc_has_occ(doc_a, "scip-blood blood demo 0.4.2 demo/`src/a.blood`/helper_a().", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc_a, "scip-blood blood demo 0.4.2 demo/`smoke a`(test).", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc_a, "scip-blood blood demo 0.4.2 demo/from_a().", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc_b, "scip-blood blood demo 0.4.2 demo/`src/b.blood`/helper_b().", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc_b, "scip-blood blood demo 0.4.2 demo/`smoke b`(test).", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc_b, "scip-blood blood demo 0.4.2 demo/`src/a.blood`/helper_a().", blood.scip.ROLE_READ_ACCESS)
+
+        let impl_syms = Set.new<str>()
+        let conv_op_syms = Set.new<str>()
+        let tag_op_syms = Set.new<str>()
+        for s in doc_impls.symbols {
+            if s.symbol.contains("impl ") { let _ = impl_syms.insert_str_view(s.symbol) }
+            if s.display_name == "conv" && s.kind is .Method { let _ = conv_op_syms.insert_str_view(s.symbol) }
+            if s.display_name == "tag" && s.kind is .Method { let _ = tag_op_syms.insert_str_view(s.symbol) }
+        }
+        assert impl_syms.len() >= 6u64
+        assert conv_op_syms.len() == 4u64
+        assert tag_op_syms.len() == 2u64
+    }
+}
+
+test "blood scip emits exact ranges, enclosing_range, non-overlapping impls, deep field chains, and cross-file impl rels under filters" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-exact")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_all = "$dir/all.scip"
+        let out_filt = "$dir/filt.scip"
+        let out_types = "$dir/types.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"demo\"\n    version: \"1.0.0\"\n    entry: \"demo.main\"\n}\n",
+        ))?
+        std.sys.Fs.write("$proj/src/types.blood", std.bytes.of_str(
+            "namespace demo\n\npub struct Point { pub x: i64, pub y: i64 }\npub struct Wrapper { pub inner: Point }\npub struct Outer1 { pub w: Wrapper }\npub struct Outer2 { pub o1: Outer1 }\npub struct Outer3 { pub o2: Outer2 }\npub struct Outer4 { pub o3: Outer3 }\npub struct OtherA { pub a: i64 }\npub struct OtherB { pub b: i64 }\npub struct Bad {}\npub enum Status { Idle, Moved { dx: i64 } }\npub trait Label { fn label(p: Self) -> i64 }\npub trait Conv<T> { fn conv(p: Self, x: T) -> i64 }\npub fn Point.sum(p: Point) -> i64 { p.x + p.y }\npub service Clock { fn now() -> i64 fails { Bad } }\npub layer FixedClock: Clock { fn now() -> i64 fails { Bad } { 42 } }\npub fn make_point() -> Point { Point { x: 1, y: 2 } }\npub fn make_deep() -> Outer4 { Outer4 { o3: Outer3 { o2: Outer2 { o1: Outer1 { w: Wrapper { inner: make_point() } } } } } }\n",
+        ))?
+        std.sys.Fs.write("$proj/src/impls.blood", std.bytes.of_str(
+            "namespace demo\n\nimpl Label for Point {\n    fn label(p: Point) -> i64 { p.x + p.y }\n}\nimpl Conv<OtherA> for Point { fn conv(p: Point, x: OtherA) -> i64 { p.x + x.a } }\nimpl Conv<OtherB> for Wrapper { fn conv(p: Wrapper, x: OtherB) -> i64 { p.inner.y + x.b } }\n",
+        ))?
+        // Exact 0-based line/column layout:
+        // 0: namespace demo
+        // 1:
+        // 2: pub fn run() -> i64 needs { Clock } {
+        // 3:     let p = make_point()
+        // 4:     let a = make_point().sum()
+        // 5:     let xs: [Point; 1] = [make_point()]
+        // 6:     let b = xs[0].sum()
+        // 7:     let c = Point { x: 3, y: 4 }.sum()
+        // 8:     let d = p.label()
+        // 9:     let e = Clock.now() ?? 0
+        // 10:    let s = Status.Moved { dx: 5 }
+        // 11:    let n = match s { .Moved { dx: d } => d, .Idle => 0 }
+        // 12:    let m = match s { Status.Moved { dx: v } => v, Status.Idle => 0 }
+        // 13:    let q = match s { Status.Moved { .. } => 1, Status.Idle => 0 }
+        // 14:    let w = make_deep().o3.o2.o1.w.inner.x
+        // 15:    a + b + c + d + e + n + m + q + w
+        // 16: }
+        let main_src = "namespace demo\n\npub fn run() -> i64 needs { Clock } {\n    let p = make_point()\n    let a = make_point().sum()\n    let xs: [Point; 1] = [make_point()]\n    let b = xs[0].sum()\n    let c = Point { x: 3, y: 4 }.sum()\n    let d = p.label()\n    let e = Clock.now() ?? 0\n    let s = Status.Moved { dx: 5 }\n    let n = match s { .Moved { dx: d } => d, .Idle => 0 }\n    let m = match s { Status.Moved { dx: v } => v, Status.Idle => 0 }\n    let q = match s { Status.Moved { .. } => 1, Status.Idle => 0 }\n    let w = make_deep().o3.o2.o1.w.inner.x\n    a + b + c + d + e + n + m + q + w\n}\n\npub fn main() -> i64 { provide { FixedClock } { run() } }\n"
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(main_src))?
+
+        let parsed_chk = parse_args(["check"], db, .Compact)?
+        let inv_chk = CliInvocation { db: db.clone(), db_explicit: true, format: .Compact, ..parsed_chk }
+        let lib_chk = QueryStd {}
+        let prof_chk = blood.drive_core.RunProfile.off()
+        let id_chk = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 41, b: 42, c: 43, d: 44 }, "")?
+        let chk = qv2_run(inv_chk, proj, mut lib_chk, id_chk, mut prof_chk)?
+        if chk.code != 0u8 { assert chk.text == "" }
+        assert chk.code == 0u8
+
+        let (r_all, idx_all) = scip_test_run(proj, db, ["scip", "-o", out_all.clone()], .Compact)?
+        if r_all.code != 0u8 { assert r_all.text == "" }
+        assert r_all.code == 0u8
+        let raw_all = std.sys.Fs.read(out_all)?
+        scip_assert_valid(idx_all, raw_all.view_of())
+        assert idx_all.documents.len() == 3u64
+
+        // Verify `impl Label for Point` has strictly non-overlapping `impl`, `Label`, and `Point` tokens.
+        let pfx = "scip-blood blood demo 1.0.0 demo/"
+        let impls_doc = idx_all.documents[0]
+        assert impls_doc.relative_path == "src/impls.blood"
+        assert scip_doc_has_exact_occ(impls_doc, "${pfx}`impl demo.Label for demo.Point`#", blood.scip.ROLE_DEFINITION, blood.scip.Range.single(2, 0, 4), .Keyword, .None)
+        assert scip_doc_has_exact_occ(impls_doc, "${pfx}Label#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(2, 5, 10), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(impls_doc, "${pfx}Point#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(2, 15, 20), .IdentifierType, .None)
+
+        let (r_types, idx_types) = scip_test_run(proj, db, ["scip", "-o", out_types.clone(), "src/types.blood"], .Compact)?
+        if r_types.code != 0u8 { assert r_types.text == "" }
+        assert r_types.code == 0u8
+        let raw_types = std.sys.Fs.read(out_types)?
+        scip_assert_valid(idx_types, raw_types.view_of())
+        assert idx_types.documents.len() == 1u64
+        assert scip_doc_has_sym_rel(idx_types.documents[0], "${pfx}Point#", "${pfx}Label#", true)
+        let found_svc_fails_sig = false
+        let found_layer_fails_sig = false
+        for s in idx_types.documents[0].symbols {
+            if s.symbol == "${pfx}Clock#now()." && s.signature_documentation is .Some(sd) && sd.text.contains("fails { Bad }") {
+                found_svc_fails_sig = true
+            }
+            if s.symbol == "${pfx}FixedClock#now()." && s.signature_documentation is .Some(sd) && sd.text.contains("fails { Bad }") {
+                found_layer_fails_sig = true
+            }
+        }
+        assert found_svc_fails_sig && found_layer_fails_sig
+
+        let (r_filt, idx_filt) = scip_test_run(proj, db, ["scip", "-o", out_filt.clone(), "src/main.blood"], .Compact)?
+        if r_filt.code != 0u8 { assert r_filt.text == "" }
+        assert r_filt.code == 0u8
+        let raw_filt = std.sys.Fs.read(out_filt)?
+        scip_assert_valid(idx_filt, raw_filt.view_of())
+        assert idx_filt.documents.len() == 1u64
+        let doc = idx_filt.documents[0]
+        assert doc.relative_path == "src/main.blood"
+
+        assert scip_doc_has_exact_occ(doc, "${pfx}run().", blood.scip.ROLE_DEFINITION, blood.scip.Range.single(2, 7, 10), .IdentifierFunctionDefinition, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}make_point().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(4, 12, 22), .IdentifierFunction, .Some(blood.scip.Range.single(4, 12, 24)))
+        assert scip_doc_has_exact_occ(doc, "${pfx}Point#sum().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(4, 25, 28), .IdentifierFunction, .Some(blood.scip.Range.single(4, 12, 30)))
+        assert scip_doc_has_exact_occ(doc, "${pfx}Point#sum().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(6, 18, 21), .IdentifierFunction, .Some(blood.scip.Range.single(6, 12, 23)))
+        assert scip_doc_has_exact_occ(doc, "${pfx}Point#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(7, 12, 17), .IdentifierType, .Some(blood.scip.Range.single(7, 12, 32)))
+        assert scip_doc_has_exact_occ(doc, "${pfx}Point#sum().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(7, 33, 36), .IdentifierFunction, .Some(blood.scip.Range.single(7, 12, 38)))
+        assert scip_doc_has_exact_occ(doc, "${pfx}Label#label().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(8, 14, 19), .IdentifierFunction, .Some(blood.scip.Range.single(8, 12, 21)))
+        assert scip_doc_has_exact_occ(doc, "${pfx}Clock#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(9, 12, 17), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Clock#now().", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(9, 18, 21), .IdentifierFunction, .Some(blood.scip.Range.single(9, 12, 23)))
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(10, 12, 18), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Moved.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(10, 19, 24), .IdentifierType, .Some(blood.scip.Range.single(10, 12, 34)))
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Moved.dx.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(10, 27, 29), .Identifier, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Moved.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(11, 23, 28), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Moved.dx.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(11, 31, 33), .Identifier, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Idle.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(11, 46, 50), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(12, 22, 28), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Moved.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(12, 29, 34), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Moved.dx.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(12, 37, 39), .Identifier, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(12, 51, 57), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Idle.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(12, 58, 62), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(13, 22, 28), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Status#Moved.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(13, 29, 34), .IdentifierType, .None)
+        // Line 14: 6-hop field chain `make_deep().o3.o2.o1.w.inner.x` resolves EVERY hop with zero hop cap!
+        assert scip_doc_has_exact_occ(doc, "${pfx}Outer4#o3.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(14, 24, 26), .Identifier, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Outer3#o2.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(14, 27, 29), .Identifier, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Outer2#o1.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(14, 30, 32), .Identifier, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Outer1#w.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(14, 33, 34), .Identifier, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Wrapper#inner.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(14, 35, 40), .Identifier, .None)
+        assert scip_doc_has_exact_occ(doc, "${pfx}Point#x.", blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(14, 41, 42), .Identifier, .None)
+    }
+}
+
+test "blood scip populates external_symbols, hydrates std-store dots, and keeps cross-pkg impl rels off upstream types" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = blood.drive_core.scratch_work_dir("scip-ext-std")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        let std_src = "$dir/std_src"
+        let sysroot = "$dir/sysroot"
+        std.sys.Fs.make_dir_all("$std_src/std")?
+        std.sys.Fs.write("$std_src/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\"] }\n"))?
+        std.sys.Fs.write("$std_src/std/package.blood", std.bytes.of_str("Package { name: \"std\", trust: .Std }\n"))?
+        std.sys.Fs.write("$std_src/std/lib.blood", std.bytes.of_str(
+            "namespace std;\n/// Boxed integer.\npub struct Box { pub v: i64 }\n/// Increments the boxed value.\npub fn Box.inc(b: Box) -> i64 { b.v + 1 }\n/// Adds two integers.\npub fn std_add(a: i64, b: i64) -> i64 { a + b }\n/// Optional choice.\npub enum Maybe { Nope, Just { val: i64 } }\npub fn make_maybe(v: i64) -> Maybe { .Just { val: v } }\n",
+        ))?
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 51, b: 52, c: 53, d: 54 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: identity.clone() }
+        let built = build_query_std_in(mut disk, std_src, sysroot, env)?
+        if built.code != 0u8 { assert built.text == "" }
+        assert built.code == 0u8
+        let lib = query_std(mut disk, sysroot, identity.image)?
+
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_file = "$dir/index.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"app\"\n    version: \"0.2.0\"\n    entry: \"app.main\"\n}\n",
+        ))?
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(
+            "namespace app\n\npub trait LocalTag { fn tag(b: Self) -> i64 }\nimpl LocalTag for std.Box { fn tag(b: std.Box) -> i64 { b.v } }\n\npub fn main() -> i64 {\n    let b = std.Box { v: 10 }\n    let m = std.make_maybe(b.v)\n    let extra = match m { .Just { val: v } => v, .Nope => 0 }\n    std.std_add(b.inc(), b.tag()) + extra\n}\n",
+        ))?
+
+        let (rendered, idx) = scip_test_run_with_lib(proj, db, ["scip", "-o", out_file.clone()], .Compact, mut lib, identity)?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+        assert idx.documents.len() == 1u64
+        let doc = idx.documents[0]
+        let spfx = "scip-blood blood std ${blood.BLOOD_VERSION} std/"
+        assert scip_doc_has_occ(doc, "${spfx}Box#", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(doc, "${spfx}Box#inc().", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(doc, "${spfx}std_add().", blood.scip.ROLE_READ_ACCESS)
+
+        let has_ext_box = false
+        let has_ext_inc = false
+        let has_ext_add = false
+        for es in idx.external_symbols {
+            if es.symbol == "${spfx}Box#" {
+                has_ext_box = true
+                assert es.relationships.len() == 0u64
+            }
+            if es.symbol == "${spfx}Box#inc()." { has_ext_inc = true }
+            if es.symbol == "${spfx}std_add()." { has_ext_add = true }
+        }
+        assert has_ext_box
+        assert has_ext_inc
+        assert has_ext_add
+        assert scip_doc_has_occ(doc, "${spfx}Maybe#Just.", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(doc, "${spfx}Maybe#Nope.", blood.scip.ROLE_READ_ACCESS)
+
+        let chk_parsed = parse_args(["check"], db, .Compact)?
+        let chk_inv = CliInvocation { db: db.clone(), db_explicit: true, format: .Compact, ..chk_parsed }
+        let prof = blood.drive_core.RunProfile.off()
+        let chk_res = qv2_run(chk_inv, proj, mut lib, identity, mut prof)?
+        if chk_res.code != 0u8 { assert chk_res.text == "" }
+        assert chk_res.code == 0u8
+
+        let out_ro = "$dir/index-ro.scip"
+        let (ro_rendered, ro_idx) = scip_test_run_with_lib(proj, db, ["--read-only-store", "scip", "-o", out_ro.clone()], .Compact, mut lib, identity)?
+        if ro_rendered.code != 0u8 { assert ro_rendered.text == "" }
+        assert ro_rendered.code == 0u8
+        let ro_raw = std.sys.Fs.read(out_ro)?
+        scip_assert_valid(ro_idx, ro_raw.view_of())
+        assert scip_doc_has_occ(ro_idx.documents[0], "${spfx}Maybe#Just.", blood.scip.ROLE_READ_ACCESS)
+    }
+}
+
+test "blood scip indexes multi-package workspace with distinct versions cleanly and passes protoc outside judge" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-ws-multi")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ws = "$dir/ws"
+        let db = "$dir/db"
+        let out_file = "$dir/ws.scip"
+        std.sys.Fs.make_dir_all("$ws/lib")?
+        std.sys.Fs.make_dir_all("$ws/app")?
+        std.sys.Fs.write("$ws/workspace.blood", std.bytes.of_str(
+            "Workspace { members: [\"lib\", \"app\"] }\n",
+        ))?
+        std.sys.Fs.write("$ws/lib/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"mylib\"\n    version: \"0.3.0\"\n}\n",
+        ))?
+        std.sys.Fs.write("$ws/lib/model.blood", std.bytes.of_str(
+            "namespace mylib\n\n/// Metric sample.\npub struct Sample {\n    pub val: i64\n}\n\npub fn Sample.double(s: Sample) -> i64 { s.val + s.val }\n",
+        ))?
+        std.sys.Fs.write("$ws/app/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"myapp\"\n    version: \"1.2.0\"\n    deps: [Dep { name: \"mylib\" }]\n    entry: \"myapp.main\"\n}\n",
+        ))?
+        std.sys.Fs.write("$ws/app/main.blood", std.bytes.of_str(
+            "namespace myapp\n\npub fn main() -> i64 {\n    let val: i64 = 21\n    let s = mylib.Sample { val }\n    s.double()\n}\n",
+        ))?
+        let (rendered, idx) = scip_test_run(ws, db, ["scip", "-o", out_file.clone()], .Compact)?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+        assert idx.documents.len() == 2u64
+        let app_doc = idx.documents[0]
+        let lib_doc = idx.documents[1]
+        assert app_doc.relative_path == "app/main.blood"
+        assert lib_doc.relative_path == "lib/model.blood"
+        assert scip_doc_has_occ(lib_doc, "scip-blood blood mylib 0.3.0 mylib/Sample#", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(app_doc, "scip-blood blood myapp 1.2.0 myapp/main().", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(app_doc, "scip-blood blood mylib 0.3.0 mylib/Sample#", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(app_doc, "scip-blood blood mylib 0.3.0 mylib/Sample#double().", blood.scip.ROLE_READ_ACCESS)
+    }
+}
+
+test "blood scip keeps bare is/catch test patterns as nominal refs and merges occurrences by explicit precedence" {
+    let r = blood.scip.Range.single(1i32, 4i32, 9i32)
+    let pending: Vec<ScipPendingOcc> = [
+        ScipPendingOcc {
+            occ: blood.scip.Occurrence {
+                range: r,
+                symbol: "local 0",
+                symbol_roles: blood.scip.ROLE_READ_ACCESS,
+                syntax_kind: .IdentifierLocal,
+            },
+            priority: SCIP_PRIO_LEXICAL,
+        },
+        ScipPendingOcc {
+            occ: blood.scip.Occurrence {
+                range: r,
+                symbol: "scip-blood blood demo 0.1.0 demo/Target#",
+                symbol_roles: blood.scip.ROLE_READ_ACCESS,
+                syntax_kind: .IdentifierType,
+            },
+            priority: SCIP_PRIO_TYPED_CORE,
+        },
+    ]
+    let merged = scip_merge_occurrences(mut pending)
+    assert merged.len() == 1u64
+    assert merged[0].symbol == "scip-blood blood demo 0.1.0 demo/Target#"
+
+    // Third-party `.blood/pkgs/` definitions are classified as external without becoming `Std`.
+    let ext_def = k2_index_row(
+        .None,
+        blood_core.DefName { pkg: "thirdparty", ns: "thirdparty", label: "Thing" },
+        "${blood.host.EXTERNAL_PACKAGE_PREFIX}/0123456789abcdef/lib.blood",
+        false,
+        blood.PackageTrust.User,
+    )
+    let local_def = k2_index_row(
+        .None,
+        blood_core.DefName { pkg: "app", ns: "app", label: "Main" },
+        "src/main.blood",
+        false,
+        blood.PackageTrust.User,
+    )
+    let exts = scip_external_sets_for_defs([ext_def, local_def], false)
+    assert exts.external_pkgs.contains_str("thirdparty")
+    assert !exts.std_pkgs.contains_str("thirdparty")
+    assert !exts.external_pkgs.contains_str("app")
+
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-is-catch")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_file = "$dir/index.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    entry: \"demo.main\"\n}\n",
+        ))?
+        let src = "namespace demo\n\npub struct Boom { pub code: i64 }\npub const MAGIC: i64 = 7\n\npub fn risky(v: i64) -> i64 fails { Boom } {\n    if v == 0 { fail Boom { code: 1 } }\n    v\n}\n\npub fn default_arg(x: i64 = risky(1) ?? 0) -> i64 { x }\n\npub fn main() -> i64 {\n    let a = if default_arg() is MAGIC { 1 } else { 0 }\n    let b = try { risky(0)? } catch { Boom { code } => code }\n    a + b\n}\n"
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(src))?
+
+        let (rendered, idx) = scip_test_run(proj, db, ["scip", "-o", out_file.clone()], .Compact)?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+        let doc = idx.documents[0]
+        let pfx = "scip-blood blood demo 0.1.0 demo/"
+
+        // `MAGIC` in `if ... is MAGIC` must stay a ref to `MAGIC.` (never a `local` def).
+        assert scip_doc_has_occ(doc, "${pfx}MAGIC.", blood.scip.ROLE_READ_ACCESS)
+        assert !scip_doc_has_local_sym(doc, "MAGIC", .Variable, "${pfx}main().")
+        // `Boom` in `catch { Boom { code } => code }` must stay a ref to `Boom#` (never a `local` def).
+        assert scip_doc_has_occ(doc, "${pfx}Boom#", blood.scip.ROLE_READ_ACCESS)
+        assert !scip_doc_has_local_sym(doc, "Boom", .Variable, "${pfx}main().")
+        assert scip_doc_has_local_sym(doc, "code", .Variable, "${pfx}main().")
+        // `default_arg()` (multi-op call site with default-argument evaluation) resolves to `default_arg().`.
+        assert scip_doc_has_occ(doc, "${pfx}default_arg().", blood.scip.ROLE_READ_ACCESS)
+    }
+}
+
+test "blood scip isolates per-file Names across disjoint workspace packages with colliding priv names" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-pkg-iso")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ws = "$dir/ws"
+        let db = "$dir/db"
+        let out_file = "$dir/ws.scip"
+        std.sys.Fs.make_dir_all("$ws/pkga")?
+        std.sys.Fs.make_dir_all("$ws/pkgb")?
+        std.sys.Fs.write("$ws/workspace.blood", std.bytes.of_str(
+            "Workspace { members: [\"pkga\", \"pkgb\"] }\n",
+        ))?
+        std.sys.Fs.write("$ws/pkga/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"pkga\"\n    version: \"0.1.0\"\n}\n",
+        ))?
+        std.sys.Fs.write("$ws/pkga/mod.blood", std.bytes.of_str(
+            "namespace shared\n\npriv struct Item { priv a: i64 }\npub fn make_a() -> i64 { let it = Item { a: 1 }; it.a }\n",
+        ))?
+        std.sys.Fs.write("$ws/pkgb/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"pkgb\"\n    version: \"0.2.0\"\n}\n",
+        ))?
+        std.sys.Fs.write("$ws/pkgb/mod.blood", std.bytes.of_str(
+            "namespace shared\n\npriv struct Item { priv b: i64 }\npub fn make_b() -> i64 { let it = Item { b: 2 }; it.b }\n",
+        ))?
+
+        let (rendered, idx) = scip_test_run(ws, db, ["scip", "-o", out_file.clone()], .Compact)?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+        assert idx.documents.len() == 2u64
+        let doc_a = idx.documents[0]
+        let doc_b = idx.documents[1]
+        assert doc_a.relative_path == "pkga/mod.blood"
+        assert doc_b.relative_path == "pkgb/mod.blood"
+        assert scip_doc_has_occ(doc_a, "scip-blood blood pkga 0.1.0 shared/`pkga/mod.blood`/Item#", blood.scip.ROLE_READ_ACCESS)
+        assert !scip_doc_has_occ(doc_a, "scip-blood blood pkgb 0.2.0 shared/`pkgb/mod.blood`/Item#", blood.scip.ROLE_READ_ACCESS)
+        assert scip_doc_has_occ(doc_b, "scip-blood blood pkgb 0.2.0 shared/`pkgb/mod.blood`/Item#", blood.scip.ROLE_READ_ACCESS)
+        assert !scip_doc_has_occ(doc_b, "scip-blood blood pkga 0.1.0 shared/`pkga/mod.blood`/Item#", blood.scip.ROLE_READ_ACCESS)
+    }
+}
+
+test "blood scip handles compound indexed assigns, raw keyword binders, or-pattern co-bindings, and priv impl spans" {
+    // Shared LineIndex UTF-8 coordinates and normalized POSIX/Windows/UNC URIs.
+    let sample_text = "ab\ncd\r\n🚀 x\ry"
+    let lidx = blood.lsp.LineIndex.build(sample_text)
+    assert scip_span_to_range(lidx, sample_text, 12u64, 13u64) == blood.scip.Range.single(2i32, 5i32, 6i32)
+    assert blood.lsp.path_to_uri_in("/tmp/my repo/../src", .Posix)? == "file:///tmp/src"
+    assert blood.lsp.path_to_uri_in("\\\\server\\share\\repo", .Windows)? == "file://server/share/repo"
+
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-regressions")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_file = "$dir/index.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    entry: \"demo.main\"\n}\n",
+        ))?
+        // Exact line layout:
+        // 0: namespace demo
+        // 1:
+        // 2: pub struct Item { pub v: i64 }
+        // 3: pub trait Tag { fn tag(x: Self) -> i64 }
+        // 4: priv impl Tag for Item { fn tag(x: Item) -> i64 { x.v } }
+        // 5: pub enum Choice { Left { v: i64 }, Right { v: i64 } }
+        // 6:
+        // 7: pub fn raw_kw(mut r#mut: i64) -> i64 {
+        // 8:     let r#let = r#mut + 1
+        // 9:     r#let
+        // 10: }
+        // 11:
+        // 12: pub fn main() -> i64 {
+        // 13:     let arr: [i64; 2] = [1, 2]
+        // 14:     let idx: u64 = 0
+        // 15:     arr[idx] += 3
+        // 16:     let c = Choice.Left { v: arr[idx] }
+        // 17:     let picked = match c { .Left { v } | .Right { v } => v }
+        // 18:     picked + raw_kw(Item { v: 1 }.tag())
+        // 19: }
+        let src = "namespace demo\n\npub struct Item { pub v: i64 }\npub trait Tag { fn tag(x: Self) -> i64 }\npriv impl Tag for Item { fn tag(x: Item) -> i64 { x.v } }\npub enum Choice { Left { v: i64 }, Right { v: i64 } }\n\npub fn raw_kw(mut r#mut: i64) -> i64 {\n    let r#let = r#mut + 1\n    r#let\n}\n\npub fn main() -> i64 {\n    let arr: [i64; 2] = [1, 2]\n    let idx: u64 = 0\n    arr[idx] += 3\n    let c = Choice.Left { v: arr[idx] }\n    let picked = match c { .Left { v } | .Right { v } => v }\n    picked + raw_kw(Item { v: 1 }.tag())\n}\n"
+        std.sys.Fs.write("$proj/src/main.blood", std.bytes.of_str(src))?
+
+        let (rendered, idx) = scip_test_run(proj, db, ["scip", "-o", out_file.clone()], .Compact)?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+        let doc = idx.documents[0]
+        let pfx = "scip-blood blood demo 0.1.0 demo/"
+
+        // 1. `priv impl Tag for Item`: selection span is `impl` (cols 5..9), NOT `priv` (0..4).
+        assert scip_doc_has_exact_occ(
+            doc,
+            "${pfx}`src/main.blood`/`impl demo.Tag for demo.Item`#",
+            blood.scip.ROLE_DEFINITION,
+            blood.scip.Range.single(4i32, 5i32, 9i32),
+            .Keyword,
+            .None,
+        )
+
+        // 2. Raw keyword binders `mut r#mut` (cols 18..23) and `let r#let` (cols 8..13), not `mut`/`let`.
+        let mut_param_sym: str = ""
+        let let_var_sym: str = ""
+        for o in doc.occurrences {
+            if o.range == blood.scip.Range.single(7i32, 18i32, 23i32) && (o.symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32 {
+                mut_param_sym = o.symbol.clone()
+            }
+            if o.range == blood.scip.Range.single(8i32, 8i32, 13i32) && (o.symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32 {
+                let_var_sym = o.symbol.clone()
+            }
+        }
+        assert mut_param_sym.starts_with("local ")
+        assert let_var_sym.starts_with("local ")
+        assert scip_doc_has_exact_occ(doc, mut_param_sym, blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(8i32, 16i32, 21i32), .IdentifierParameter, .None)
+        assert scip_doc_has_exact_occ(doc, let_var_sym, blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(9i32, 4i32, 9i32), .IdentifierLocal, .None)
+
+        // 3. Compound indexed assignment `arr[idx] += 3` (line 15): NO synthetic `local` definition
+        // covering line 15, and both `arr` (cols 4..7) and `idx` (cols 8..11) are preserved!
+        let saw_bogus_compound_def = false
+        let saw_arr_occ = false
+        let saw_idx_occ = false
+        for o in doc.occurrences {
+            if o.range.start_line == 15i32 && (o.symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32 {
+                saw_bogus_compound_def = true
+            }
+            if o.range == blood.scip.Range.single(15i32, 4i32, 7i32) && o.symbol.starts_with("local ") {
+                saw_arr_occ = true
+            }
+            if o.range == blood.scip.Range.single(15i32, 8i32, 11i32) && o.symbol.starts_with("local ") {
+                saw_idx_occ = true
+            }
+        }
+        assert !saw_bogus_compound_def
+        assert saw_arr_occ
+        assert saw_idx_occ
+
+        // 4. Or-pattern `.Left { v } | .Right { v } => v` (line 17): both `v` binders (cols 35..36
+        // and 50..51) share ONE `local N` symbol with the `v` use at cols 57..58 (no orphaned local).
+        let v_sym_left: str = ""
+        let v_sym_right: str = ""
+        let v_sym_use: str = ""
+        for o in doc.occurrences {
+            if o.range == blood.scip.Range.single(17i32, 35i32, 36i32) && (o.symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32 {
+                v_sym_left = o.symbol.clone()
+            }
+            if o.range == blood.scip.Range.single(17i32, 50i32, 51i32) && (o.symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32 {
+                v_sym_right = o.symbol.clone()
+            }
+            if o.range == blood.scip.Range.single(17i32, 57i32, 58i32) && (o.symbol_roles & blood.scip.ROLE_READ_ACCESS) != 0i32 {
+                v_sym_use = o.symbol.clone()
+            }
+        }
+        assert v_sym_left.starts_with("local ")
+        assert v_sym_left == v_sym_right
+        assert v_sym_left == v_sym_use
+    }
+}

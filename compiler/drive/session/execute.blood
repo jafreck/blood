@@ -774,7 +774,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
         }
     }
     match cmd {
-        Command.Show { .. } | Command.Query { .. } => {
+        Command.Show { .. } | Command.Query { .. } | Command.Scip { .. } => {
             blood.drive_core.advance_span(mut prof, mut phase, .Render)
             return qv2_read_run(inv, root, mut lib, identity, mut prof)
         }
