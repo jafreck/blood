@@ -8,13 +8,68 @@ priv const SCIP_PRIO_LEXICAL: u8 = 1u8
 priv const SCIP_PRIO_RESOLVE: u8 = 2u8
 priv const SCIP_PRIO_TYPED_CORE: u8 = 3u8
 
+/// Pending occurrence stored with raw half-open UTF-8 byte spans `[lo, hi)` so sorting,
+/// deduplication, and overlap resolution happen before `(line, char)` coordinate conversion.
 priv struct ScipPendingOcc {
-    priv occ: blood.scip.Occurrence
+    priv lo: u64
+    priv hi: u64
+    priv has_enclosing: bool = false
+    priv enc_lo: u64 = 0u64
+    priv enc_hi: u64 = 0u64
+    priv symbol: str
+    priv symbol_roles: i32
+    priv syntax_kind: blood.scip.SyntaxKind
     priv priority: u8
 }
 
-priv fn scip_push_occ(mut occs: Vec<ScipPendingOcc>, priority: u8, occ: blood.scip.Occurrence) {
-    occs.push(ScipPendingOcc { occ: occ.clone(), priority })
+priv fn scip_push_span_occ(
+    mut occs: Vec<ScipPendingOcc>,
+    priority: u8,
+    lo: u64,
+    hi: u64,
+    move symbol: str,
+    symbol_roles: i32,
+    syntax_kind: blood.scip.SyntaxKind,
+) {
+    let a = if lo <= hi { lo } else { hi }
+    let b = if lo <= hi { hi } else { lo }
+    occs.push(ScipPendingOcc {
+        lo: a,
+        hi: b,
+        symbol: move symbol,
+        symbol_roles,
+        syntax_kind,
+        priority,
+    })
+}
+
+priv fn scip_push_span_occ_enc(
+    mut occs: Vec<ScipPendingOcc>,
+    priority: u8,
+    lo: u64,
+    hi: u64,
+    enc_lo: u64,
+    enc_hi: u64,
+    move symbol: str,
+    symbol_roles: i32,
+    syntax_kind: blood.scip.SyntaxKind,
+) {
+    let a = if lo <= hi { lo } else { hi }
+    let b = if lo <= hi { hi } else { lo }
+    let ea = if enc_lo <= enc_hi { enc_lo } else { enc_hi }
+    let eb = if enc_lo <= enc_hi { enc_hi } else { enc_lo }
+    let has_enc = ea <= a && b <= eb
+    occs.push(ScipPendingOcc {
+        lo: a,
+        hi: b,
+        has_enclosing: has_enc,
+        enc_lo: ea,
+        enc_hi: eb,
+        symbol: move symbol,
+        symbol_roles,
+        syntax_kind,
+        priority,
+    })
 }
 
 /// Result of indexing one workspace source file into encoded SCIP `Document` bytes.
@@ -25,21 +80,145 @@ priv struct ScipDocResult {
     priv external_defs: Vec<u64>
 }
 
-priv fn scip_clamp_u32_to_i32(v: u32) -> i32 {
-    let cap: u32 = std.i32.MAX.to_u32()
+priv fn scip_clamp_u64_to_i32(v: u64) -> i32 {
+    let cap: u64 = std.i32.MAX.to_u64()
     if v > cap { std.i32.MAX } else { v.to_i32() }
 }
 
-/// Converts a half-open UTF-8 byte span `[lo, hi)` to a SCIP `Range` using `blood.lsp.LineIndex`.
-priv fn scip_span_to_range(idx: blood.lsp.LineIndex, text: str, lo: u64, hi: u64) -> blood.scip.Range {
-    let a = if lo <= hi { lo } else { hi }
-    let b = if lo <= hi { hi } else { lo }
-    let r = idx.span_to_range(text, a, b, .Utf8)
+/// Precomputed byte offsets of line starts and line-terminator-stripped ends for O(N + L)
+/// monotonic span-to-range conversion over raw UTF-8 bytes.
+priv struct ScipLineTable {
+    priv starts: Vec<u64>
+    priv ends: Vec<u64>
+    priv text_len: u64
+}
+
+priv fn scip_build_line_table(raw: [u8]) -> ScipLineTable {
+    let n = raw.len()
+    let est = n / 32u64 + 8u64
+    let starts: Vec<u64> = Vec.with_capacity(est)
+    let ends: Vec<u64> = Vec.with_capacity(est)
+    starts.push(0u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == '\n' {
+            ends.push(i)
+            i += 1u64
+            starts.push(i)
+        } else if b == '\r' {
+            ends.push(i)
+            if i + 1u64 < n && raw[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            starts.push(i)
+        } else {
+            i += 1u64
+        }
+    }
+    ends.push(n)
+    ScipLineTable { starts, ends, text_len: n }
+}
+
+@inline
+priv fn scip_floor_utf8(raw: [u8], pos: u64) -> u64 {
+    let n = raw.len()
+    let p = if pos > n { n } else { pos }
+    while p > 0u64 && p < n && (raw[p] & 0xC0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+@inline
+priv fn scip_col_on_line(raw: [u8], line_start: u64, line_end: u64, byte_off: u64) -> i32 {
+    let lim = if byte_off > line_end { line_end } else { byte_off }
+    let floored = scip_floor_utf8(raw, lim)
+    if floored <= line_start { 0i32 } else { scip_clamp_u64_to_i32(floored - line_start) }
+}
+
+priv fn scip_find_line(starts: [u64], lo_hint: u64, byte_off: u64) -> u64 {
+    let count = starts.len()
+    if count <= 1u64 { return 0u64 }
+    let lo = if lo_hint < count { lo_hint } else { 0u64 }
+    let hi = count
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] <= byte_off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Converts a half-open UTF-8 byte span `[lo, hi)` to a SCIP `Range` using `lt`.
+priv fn scip_span_to_range_with_table(lt: ScipLineTable, raw: [u8], lo: u64, hi: u64) -> blood.scip.Range {
+    let a0 = if lo <= hi { lo } else { hi }
+    let b0 = if lo <= hi { hi } else { lo }
+    let a = if a0 > lt.text_len { lt.text_len } else { a0 }
+    let b = if b0 > lt.text_len { lt.text_len } else { b0 }
+    let starts = lt.starts.view_of()
+    let ends = lt.ends.view_of()
+    let sl = scip_find_line(starts, 0u64, a)
+    let sc = scip_col_on_line(raw, starts[sl], ends[sl], a)
+    if b <= ends[sl] {
+        let ec = scip_col_on_line(raw, starts[sl], ends[sl], b)
+        return blood.scip.Range {
+            start_line: scip_clamp_u64_to_i32(sl),
+            start_char: sc,
+            end_line: scip_clamp_u64_to_i32(sl),
+            end_char: ec,
+        }
+    }
+    let el = scip_find_line(starts, sl, b)
+    let ec = scip_col_on_line(raw, starts[el], ends[el], b)
     blood.scip.Range {
-        start_line: scip_clamp_u32_to_i32(r.start.line),
-        start_char: scip_clamp_u32_to_i32(r.start.character),
-        end_line: scip_clamp_u32_to_i32(r.end.line),
-        end_char: scip_clamp_u32_to_i32(r.end.character),
+        start_line: scip_clamp_u64_to_i32(sl),
+        start_char: sc,
+        end_line: scip_clamp_u64_to_i32(el),
+        end_char: ec,
+    }
+}
+
+/// Monotonic cursor conversion for sorted spans: O(1) amortized for `lo` and single-line `hi`.
+@inline
+priv fn scip_span_to_range_cursor(
+    lt: ScipLineTable,
+    raw: [u8],
+    lo: u64,
+    hi: u64,
+    mut cursor_line: u64,
+) -> blood.scip.Range {
+    let a = if lo > lt.text_len { lt.text_len } else { lo }
+    let b = if hi > lt.text_len { lt.text_len } else { hi }
+    let starts = lt.starts.view_of()
+    let ends = lt.ends.view_of()
+    let n_lines = starts.len()
+    while cursor_line + 1u64 < n_lines && starts[cursor_line + 1u64] <= a {
+        cursor_line += 1u64
+    }
+    let sl = cursor_line
+    let sc = scip_col_on_line(raw, starts[sl], ends[sl], a)
+    if b <= ends[sl] {
+        let ec = scip_col_on_line(raw, starts[sl], ends[sl], b)
+        return blood.scip.Range {
+            start_line: scip_clamp_u64_to_i32(sl),
+            start_char: sc,
+            end_line: scip_clamp_u64_to_i32(sl),
+            end_char: ec,
+        }
+    }
+    let el = scip_find_line(starts, sl, b)
+    let ec = scip_col_on_line(raw, starts[el], ends[el], b)
+    blood.scip.Range {
+        start_line: scip_clamp_u64_to_i32(sl),
+        start_char: sc,
+        end_line: scip_clamp_u64_to_i32(el),
+        end_char: ec,
     }
 }
 
@@ -130,29 +309,87 @@ priv fn scip_scan_path_segs(raw: [u8], span: blood.TextSpan, max_segs: u64) -> V
     out
 }
 
-/// Pairs each `surf.items[i]` to its `def_index` in `doc_defs` (1-to-1) by physical source span.
+@derive(Copy)
+priv struct ScipDefSpanRow {
+    priv lo: u64
+    priv hi: u64
+    priv di: u64
+}
+
+priv fn scip_sorted_doc_def_spans(ix: ScipWorkspaceIndex, doc_defs: [u64]) -> (Vec<ScipDefSpanRow>, Vec<u64>) {
+    let rows: Vec<ScipDefSpanRow> = Vec.with_capacity(doc_defs.len())
+    for di in doc_defs {
+        let e = ix.defs[di]
+        if e.has_span {
+            rows.push(ScipDefSpanRow { lo: e.span.lo, hi: e.span.hi, di })
+        }
+    }
+    if rows.len() > 1u64 {
+        rows.sort_by(|a: ScipDefSpanRow, b: ScipDefSpanRow| -> Ordering {
+            if a.lo != b.lo {
+                if a.lo < b.lo { Ordering.Less } else { Ordering.Greater }
+            } else if a.hi != b.hi {
+                if a.hi < b.hi { Ordering.Less } else { Ordering.Greater }
+            } else if a.di < b.di {
+                Ordering.Less
+            } else if a.di > b.di {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        })
+    }
+    let max_hi: Vec<u64> = Vec.with_capacity(rows.len())
+    let cur_max: u64 = 0u64
+    for r in rows {
+        if r.hi > cur_max { cur_max = r.hi }
+        max_hi.push(cur_max)
+    }
+    (move rows, move max_hi)
+}
+
+/// Returns count of entries in `rows` with `row.lo <= target_lo`.
+priv fn scip_upper_bound_def_lo(rows: [ScipDefSpanRow], target_lo: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if rows[mid].lo <= target_lo {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Pairs each `surf.items[i]` to its `def_index` in `doc_defs` (1-to-1) by physical source span
+/// in O(I log D) using sorted def spans + prefix `max_hi` pruning.
 priv fn scip_pair_surface_items(
-    ix: ScipWorkspaceIndex,
     surf: blood.Surface,
-    doc_defs: [u64],
+    def_spans: [ScipDefSpanRow],
+    max_hi: [u64],
 ) -> Vec<Option<u64>> {
     let out: Vec<Option<u64>> = Vec.filled(surf.items.len(), .None)
+    if def_spans.len() == 0u64 { return out }
     let used = Set.new<u64>()
     for i in 0u64..surf.items.len() {
         let it = surf.items[i]
         let ilo = it.span.lo.to_u64()
         let ihi = it.span.hi.to_u64()
+        let ub = scip_upper_bound_def_lo(def_spans, ilo)
         let best: Option<u64> = .None
         let best_dist: u64 = std.u64.MAX
-        for di in doc_defs {
-            if used.contains(di) { continue }
-            let e = ix.defs[di]
-            if !e.has_span { continue }
-            if e.span.lo <= ilo && ihi <= e.span.hi + 2u64 {
-                let dist = (ilo - e.span.lo) + (if e.span.hi >= ihi { e.span.hi - ihi } else { 0u64 })
+        let k = ub
+        while k > 0u64 {
+            k -= 1u64
+            if max_hi[k] + 2u64 < ihi { break }
+            let r = def_spans[k]
+            if ihi <= r.hi + 2u64 && !used.contains(r.di) {
+                let dist = (ilo - r.lo) + (if r.hi >= ihi { r.hi - ihi } else { 0u64 })
                 if dist < best_dist {
                     best_dist = dist
-                    best = .Some(di)
+                    best = .Some(r.di)
                 }
             }
         }
@@ -164,26 +401,82 @@ priv fn scip_pair_surface_items(
     out
 }
 
+/// Binary-search containment check over source-ordered, non-overlapping `test_spans`.
 priv fn scip_span_in_tests(sp: NavSpan, test_spans: [NavSpan]) -> bool {
-    for ts in test_spans {
-        if ts.lo <= sp.lo && sp.hi <= ts.hi { return true }
+    let n = test_spans.len()
+    if n == 0u64 { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if test_spans[mid].lo <= sp.lo {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
     }
-    false
+    if lo == 0u64 { return false }
+    let ts = test_spans[lo - 1u64]
+    ts.lo <= sp.lo && sp.hi <= ts.hi
 }
 
-priv fn scip_enclosing_symbol_for_span(sp: NavSpan, scopes: [(NavSpan, str)]) -> str {
-    let best_len: u64 = std.u64.MAX
-    let best_sym: str = ""
+priv fn scip_prepare_enclosing_scopes(move scopes: Vec<(NavSpan, str)>) -> (Vec<(NavSpan, str)>, Vec<u64>) {
+    if scopes.len() > 1u64 {
+        scopes.sort_by(|a: (NavSpan, str), b: (NavSpan, str)| -> Ordering {
+            if a.0.lo != b.0.lo {
+                if a.0.lo < b.0.lo { Ordering.Less } else { Ordering.Greater }
+            } else if a.0.hi != b.0.hi {
+                if a.0.hi > b.0.hi { Ordering.Less } else { Ordering.Greater }
+            } else {
+                Ordering.Equal
+            }
+        })
+    }
+    let max_hi: Vec<u64> = Vec.with_capacity(scopes.len())
+    let cur_max: u64 = 0u64
     for sc in scopes {
-        if sc.0.lo <= sp.lo && sp.hi <= sc.0.hi {
-            let len = sc.0.hi - sc.0.lo
+        if sc.0.hi > cur_max { cur_max = sc.0.hi }
+        max_hi.push(cur_max)
+    }
+    (move scopes, move max_hi)
+}
+
+priv fn scip_enclosing_symbol_for_span(
+    sp: NavSpan,
+    scopes: [(NavSpan, str)],
+    max_hi: [u64],
+) -> str {
+    let n = scopes.len()
+    if n == 0u64 { return "" }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if scopes[mid].0.lo <= sp.lo {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let best_len: u64 = std.u64.MAX
+    let best_idx: Option<u64> = .None
+    let k = lo
+    while k > 0u64 {
+        k -= 1u64
+        if max_hi[k] < sp.hi { break }
+        let sc_sp = scopes[k].0
+        if sc_sp.lo <= sp.lo && sp.hi <= sc_sp.hi {
+            let len = sc_sp.hi - sc_sp.lo
             if len < best_len {
                 best_len = len
-                best_sym = sc.1.clone()
+                best_idx = .Some(k)
             }
         }
     }
-    best_sym
+    match best_idx {
+        .Some(idx) => scopes[idx].1.clone()
+        .None => ""
+    }
 }
 
 /// Runs canonical `blood.resolve.Session` (`record_refs = true`) over every item of `surf` and
@@ -200,7 +493,6 @@ priv fn scip_emit_resolve_refs(
     trust: Option<blood.PackageTrust>,
     text: str,
     raw: [u8],
-    line_idx: blood.lsp.LineIndex,
     item_to_def: [Option<u64>],
     test_spans: [NavSpan],
     mut occs: Vec<ScipPendingOcc>,
@@ -255,14 +547,14 @@ priv fn scip_emit_resolve_refs(
                     let segs = scip_scan_path_segs(raw, site.span, want_segs)
                     if segs.len() == 0u64 { continue }
 
-                    let expr_enc_opt: Option<blood.scip.Range> = match site.expr_id {
+                    let expr_enc_opt: Option<NavSpan> = match site.expr_id {
                         .Some(eid) => {
                             let ei = eid.to_u64()
                             if ei < pres.expr_offsets.len() && ei < pres.expr_ends.len() {
                                 let elo = pres.expr_offsets[ei].to_u64()
                                 let ehi = pres.expr_ends[ei].to_u64()
                                 if elo < ehi && ehi <= text.len() {
-                                    .Some(scip_span_to_range(line_idx, text, elo, ehi))
+                                    .Some(NavSpan { lo: elo, hi: ehi })
                                 } else { .None }
                             } else { .None }
                         }
@@ -274,12 +566,10 @@ priv fn scip_emit_resolve_refs(
                             let owner_seg = segs[segs.len() - 2u64]
                             let mem_seg = segs[segs.len() - 1u64]
                             let mem_name = scip_slice_text(text, mem_seg)
-                            scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                                range: scip_span_to_range(line_idx, text, owner_seg.lo, owner_seg.hi),
-                                symbol: target.scip_symbol.clone(),
-                                symbol_roles: ref_role,
-                                syntax_kind: .IdentifierType,
-                            })
+                            scip_push_span_occ(
+                                mut occs, SCIP_PRIO_RESOLVE, owner_seg.lo, owner_seg.hi,
+                                target.scip_symbol.clone(), ref_role, .IdentifierType,
+                            )
                             if mem_name.len() > 0u64 {
                                 if site.pat_role is .Some(_) {
                                     pat_targets.insert(ref_sp, (target_di, mem_name.clone()))
@@ -290,28 +580,28 @@ priv fn scip_emit_resolve_refs(
                                     _ => ("", .Identifier)
                                 }
                                 if mem_sym.len() > 0u64 {
-                                    let mr = scip_span_to_range(line_idx, text, mem_seg.lo, mem_seg.hi)
-                                    let enc: Option<blood.scip.Range> = match expr_enc_opt {
-                                        .Some(er) if er != mr && er.encloses(mr) => .Some(er)
-                                        _ => .None
+                                    match expr_enc_opt {
+                                        .Some(er) if er != mem_seg && er.lo <= mem_seg.lo && mem_seg.hi <= er.hi => {
+                                            scip_push_span_occ_enc(
+                                                mut occs, SCIP_PRIO_RESOLVE, mem_seg.lo, mem_seg.hi, er.lo, er.hi,
+                                                move mem_sym, ref_role, mem_sx,
+                                            )
+                                        }
+                                        _ => {
+                                            scip_push_span_occ(
+                                                mut occs, SCIP_PRIO_RESOLVE, mem_seg.lo, mem_seg.hi,
+                                                move mem_sym, ref_role, mem_sx,
+                                            )
+                                        }
                                     }
-                                    scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                                        range: mr,
-                                        symbol: mem_sym,
-                                        symbol_roles: ref_role,
-                                        syntax_kind: mem_sx,
-                                        enclosing_range: enc,
-                                    })
                                 }
                             }
                         } else {
                             let seg = segs[0]
-                            scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                                range: scip_span_to_range(line_idx, text, seg.lo, seg.hi),
-                                symbol: target.scip_symbol.clone(),
-                                symbol_roles: ref_role,
-                                syntax_kind: target.syntax_kind,
-                            })
+                            scip_push_span_occ(
+                                mut occs, SCIP_PRIO_RESOLVE, seg.lo, seg.hi,
+                                target.scip_symbol.clone(), ref_role, target.syntax_kind,
+                            )
                         }
                         continue
                     }
@@ -329,27 +619,27 @@ priv fn scip_emit_resolve_refs(
                             ext_defs.push(owner_di)
                         }
                         let owner_seg = segs[segs.len() - 2u64]
-                        scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                            range: scip_span_to_range(line_idx, text, owner_seg.lo, owner_seg.hi),
-                            symbol: owner.scip_symbol.clone(),
-                            symbol_roles: ref_role,
-                            syntax_kind: .IdentifierType,
-                        })
+                        scip_push_span_occ(
+                            mut occs, SCIP_PRIO_RESOLVE, owner_seg.lo, owner_seg.hi,
+                            owner.scip_symbol.clone(), ref_role, .IdentifierType,
+                        )
                     }
 
                     let leaf = segs[segs.len() - 1u64]
-                    let lr = scip_span_to_range(line_idx, text, leaf.lo, leaf.hi)
-                    let enc: Option<blood.scip.Range> = match expr_enc_opt {
-                        .Some(er) if er != lr && er.encloses(lr) => .Some(er)
-                        _ => .None
+                    match expr_enc_opt {
+                        .Some(er) if er != leaf && er.lo <= leaf.lo && leaf.hi <= er.hi => {
+                            scip_push_span_occ_enc(
+                                mut occs, SCIP_PRIO_RESOLVE, leaf.lo, leaf.hi, er.lo, er.hi,
+                                target.scip_symbol.clone(), ref_role, target.syntax_kind,
+                            )
+                        }
+                        _ => {
+                            scip_push_span_occ(
+                                mut occs, SCIP_PRIO_RESOLVE, leaf.lo, leaf.hi,
+                                target.scip_symbol.clone(), ref_role, target.syntax_kind,
+                            )
+                        }
                     }
-                    scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                        range: lr,
-                        symbol: target.scip_symbol.clone(),
-                        symbol_roles: ref_role,
-                        syntax_kind: target.syntax_kind,
-                        enclosing_range: enc,
-                    })
                 }
                 blood.resolve.resolve_session_recycle(
                     mut sess, move pres.draft.def, move pres.draft.dots,
@@ -365,8 +655,6 @@ priv fn scip_emit_resolve_refs(
 /// Emits labeled field references for a `SurfaceExprKind.Construct` struct or variant initializer.
 priv fn scip_emit_construct_field_refs(
     raw: [u8],
-    text: str,
-    line_idx: blood.lsp.LineIndex,
     surf_opt: Option<blood.Surface>,
     surf_exprs: Map<NavSpan, u64>,
     full_sp: NavSpan,
@@ -389,12 +677,7 @@ priv fn scip_emit_construct_field_refs(
             .Some(vname) => scip_variant_field_symbol(owner_sym, vname, sf.name)
             .None => scip_field_symbol(owner_sym, sf.name)
         }
-        scip_push_occ(mut occs, priority, blood.scip.Occurrence {
-            range: scip_span_to_range(line_idx, text, fsp.lo, fsp.hi),
-            symbol: fsym,
-            symbol_roles: ref_role,
-            syntax_kind: .Identifier,
-        })
+        scip_push_span_occ(mut occs, priority, fsp.lo, fsp.hi, move fsym, ref_role, .Identifier)
     }
 }
 
@@ -405,9 +688,7 @@ priv fn scip_emit_def_and_checked_occs(
     ix: ScipWorkspaceIndex,
     read: K2Read,
     checked_ix: ScipCheckedIndex,
-    text: str,
     raw: [u8],
-    line_idx: blood.lsp.LineIndex,
     surf_opt: Option<blood.Surface>,
     surf_exprs: Map<NavSpan, u64>,
     doc_defs: [u64],
@@ -425,7 +706,6 @@ priv fn scip_emit_def_and_checked_occs(
         let test_bit = if e.is_test { blood.scip.ROLE_TEST } else { 0i32 }
         let def_role = blood.scip.ROLE_DEFINITION | test_bit
         let ref_role = blood.scip.ROLE_READ_ACCESS | test_bit
-        let enc_range = scip_span_to_range(line_idx, text, e.span.lo, e.span.hi)
 
         // For companion definitions (`pub fn Point.sum(...)`), split the `Point.sum` selection span
         // so `Point` gets a `Point#` type reference and `sum` gets the `Point#sum().` definition.
@@ -435,24 +715,17 @@ priv fn scip_emit_def_and_checked_occs(
             if segs.len() >= 2u64 {
                 let owner_seg = segs[segs.len() - 2u64]
                 let owner = ix.defs[owner_di]
-                scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                    range: scip_span_to_range(line_idx, text, owner_seg.lo, owner_seg.hi),
-                    symbol: owner.scip_symbol.clone(),
-                    symbol_roles: ref_role,
-                    syntax_kind: .IdentifierType,
-                })
+                scip_push_span_occ(
+                    mut occs, SCIP_PRIO_RESOLVE, owner_seg.lo, owner_seg.hi,
+                    owner.scip_symbol.clone(), ref_role, .IdentifierType,
+                )
                 def_sel_sp = segs[segs.len() - 1u64]
             }
         }
-        let range = scip_span_to_range(line_idx, text, def_sel_sp.lo, def_sel_sp.hi)
-        let enclosing: Option<blood.scip.Range> = if enc_range.encloses(range) { .Some(enc_range) } else { .None }
-        scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-            range,
-            symbol: e.scip_symbol.clone(),
-            symbol_roles: def_role,
-            syntax_kind: scip_syntax_kind_for_tag(e.tag, true),
-            enclosing_range: enclosing,
-        })
+        scip_push_span_occ_enc(
+            mut occs, SCIP_PRIO_TYPED_CORE, def_sel_sp.lo, def_sel_sp.hi, e.span.lo, e.span.hi,
+            e.scip_symbol.clone(), def_role, scip_syntax_kind_for_tag(e.tag, true),
+        )
         syms.push(scip_symbol_info_for_entry(e))
 
         let d = read.defs[e.row]
@@ -484,12 +757,10 @@ priv fn scip_emit_def_and_checked_occs(
                     let ftok = nav_trailing_ident(raw, full_sp)
                     let is_w = ft.is_write || writes.contains(full_sp)
                     let frole = (if is_w { blood.scip.ROLE_WRITE_ACCESS } else { blood.scip.ROLE_READ_ACCESS }) | test_bit
-                    scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                        range: scip_span_to_range(line_idx, text, ftok.lo, ftok.hi),
-                        symbol: scip_field_symbol(owner.scip_symbol, ft.field),
-                        symbol_roles: frole,
-                        syntax_kind: .Identifier,
-                    })
+                    scip_push_span_occ(
+                        mut occs, SCIP_PRIO_TYPED_CORE, ftok.lo, ftok.hi,
+                        scip_field_symbol(owner.scip_symbol, ft.field), frole, .Identifier,
+                    )
                 }
                 continue
             }
@@ -501,23 +772,25 @@ priv fn scip_emit_def_and_checked_occs(
                     if owner.is_upstream && ext_set.insert(owner_di) { ext_defs.push(owner_di) }
                     if mt.variant.len() > 0u64 {
                         let tok_sp = scip_expr_token_span(raw, surf_opt, surf_exprs, full_sp)
-                        let tr = scip_span_to_range(line_idx, text, tok_sp.lo, tok_sp.hi)
-                        let fr = scip_span_to_range(line_idx, text, full_sp.lo, full_sp.hi)
-                        let enc: Option<blood.scip.Range> = if fr != tr && fr.encloses(tr) { .Some(fr) } else { .None }
-                        scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                            range: tr,
-                            symbol: scip_variant_symbol(owner.scip_symbol, mt.variant),
-                            symbol_roles: ref_role,
-                            syntax_kind: .IdentifierType,
-                            enclosing_range: enc,
-                        })
+                        let vsym = scip_variant_symbol(owner.scip_symbol, mt.variant)
+                        if full_sp != tok_sp && full_sp.lo <= tok_sp.lo && tok_sp.hi <= full_sp.hi {
+                            scip_push_span_occ_enc(
+                                mut occs, SCIP_PRIO_TYPED_CORE, tok_sp.lo, tok_sp.hi, full_sp.lo, full_sp.hi,
+                                move vsym, ref_role, .IdentifierType,
+                            )
+                        } else {
+                            scip_push_span_occ(
+                                mut occs, SCIP_PRIO_TYPED_CORE, tok_sp.lo, tok_sp.hi,
+                                move vsym, ref_role, .IdentifierType,
+                            )
+                        }
                         scip_emit_construct_field_refs(
-                            raw, text, line_idx, surf_opt, surf_exprs, full_sp,
+                            raw, surf_opt, surf_exprs, full_sp,
                             owner.scip_symbol, .Some(mt.variant.clone()), ref_role, SCIP_PRIO_TYPED_CORE, mut occs,
                         )
                     } else {
                         scip_emit_construct_field_refs(
-                            raw, text, line_idx, surf_opt, surf_exprs, full_sp,
+                            raw, surf_opt, surf_exprs, full_sp,
                             owner.scip_symbol, .None, ref_role, SCIP_PRIO_TYPED_CORE, mut occs,
                         )
                     }
@@ -528,34 +801,41 @@ priv fn scip_emit_def_and_checked_occs(
             // 3. Checked `Op.Call` / `SplicedCallSite` (dot calls, trait/service ops, implicit `.from_rgb()`, generics).
             if facts_opt is .Some(facts) && facts.calls.get_view(eid) is .Some(ct) {
                 let tok_sp = scip_expr_token_span(raw, surf_opt, surf_exprs, full_sp)
-                let tr = scip_span_to_range(line_idx, text, tok_sp.lo, tok_sp.hi)
-                let fr = scip_span_to_range(line_idx, text, full_sp.lo, full_sp.hi)
-                let enc: Option<blood.scip.Range> = if fr != tr && fr.encloses(tr) { .Some(fr) } else { .None }
+                let has_enc = full_sp != tok_sp && full_sp.lo <= tok_sp.lo && tok_sp.hi <= full_sp.hi
                 match ct {
                     .Def { id } => {
                         if ix.id_to_def.get_cloned(id) is .Some(to_di) {
                             let target = ix.defs[to_di]
                             if target.is_upstream && ext_set.insert(to_di) { ext_defs.push(to_di) }
-                            scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                                range: tr,
-                                symbol: target.scip_symbol.clone(),
-                                symbol_roles: ref_role,
-                                syntax_kind: target.syntax_kind,
-                                enclosing_range: enc,
-                            })
+                            if has_enc {
+                                scip_push_span_occ_enc(
+                                    mut occs, SCIP_PRIO_TYPED_CORE, tok_sp.lo, tok_sp.hi, full_sp.lo, full_sp.hi,
+                                    target.scip_symbol.clone(), ref_role, target.syntax_kind,
+                                )
+                            } else {
+                                scip_push_span_occ(
+                                    mut occs, SCIP_PRIO_TYPED_CORE, tok_sp.lo, tok_sp.hi,
+                                    target.scip_symbol.clone(), ref_role, target.syntax_kind,
+                                )
+                            }
                         }
                     }
                     .Op { owner, op_name } => {
                         if ix.id_to_def.get_cloned(owner) is .Some(to_di) {
                             let target = ix.defs[to_di]
                             if target.is_upstream && ext_set.insert(to_di) { ext_defs.push(to_di) }
-                            scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                                range: tr,
-                                symbol: scip_op_symbol(target.scip_symbol, op_name),
-                                symbol_roles: ref_role,
-                                syntax_kind: .IdentifierFunction,
-                                enclosing_range: enc,
-                            })
+                            let osym = scip_op_symbol(target.scip_symbol, op_name)
+                            if has_enc {
+                                scip_push_span_occ_enc(
+                                    mut occs, SCIP_PRIO_TYPED_CORE, tok_sp.lo, tok_sp.hi, full_sp.lo, full_sp.hi,
+                                    move osym, ref_role, .IdentifierFunction,
+                                )
+                            } else {
+                                scip_push_span_occ(
+                                    mut occs, SCIP_PRIO_TYPED_CORE, tok_sp.lo, tok_sp.hi,
+                                    move osym, ref_role, .IdentifierFunction,
+                                )
+                            }
                         }
                     }
                 }
@@ -568,12 +848,10 @@ priv fn scip_emit_def_and_checked_occs(
                     let target = ix.defs[to_di]
                     if target.is_upstream && ext_set.insert(to_di) { ext_defs.push(to_di) }
                     let tok_sp = nav_trailing_ident(raw, full_sp)
-                    scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                        range: scip_span_to_range(line_idx, text, tok_sp.lo, tok_sp.hi),
-                        symbol: target.scip_symbol.clone(),
-                        symbol_roles: ref_role,
-                        syntax_kind: target.syntax_kind,
-                    })
+                    scip_push_span_occ(
+                        mut occs, SCIP_PRIO_TYPED_CORE, tok_sp.lo, tok_sp.hi,
+                        target.scip_symbol.clone(), ref_role, target.syntax_kind,
+                    )
                 }
                 continue
             }
@@ -582,14 +860,14 @@ priv fn scip_emit_def_and_checked_occs(
             if d.def.exprs[ei] is .StructInit { ty, .. } | .StructUpdate { ty, .. } {
                 if k2_slot_id(d, ty) is .Some(sid) && ix.id_to_def.get_cloned(sid) is .Some(to_di) {
                     scip_emit_construct_field_refs(
-                        raw, text, line_idx, surf_opt, surf_exprs, full_sp,
+                        raw, surf_opt, surf_exprs, full_sp,
                         ix.defs[to_di].scip_symbol, .None, ref_role, SCIP_PRIO_RESOLVE, mut occs,
                     )
                 }
             } else if d.def.exprs[ei] is .EnumInit { ty, variant, .. } && variant.len() > 0u64 {
                 if k2_slot_id(d, ty) is .Some(sid) && ix.id_to_def.get_cloned(sid) is .Some(to_di) {
                     scip_emit_construct_field_refs(
-                        raw, text, line_idx, surf_opt, surf_exprs, full_sp,
+                        raw, surf_opt, surf_exprs, full_sp,
                         ix.defs[to_di].scip_symbol, .Some(variant.clone()), ref_role, SCIP_PRIO_RESOLVE, mut occs,
                     )
                 }
@@ -598,24 +876,37 @@ priv fn scip_emit_def_and_checked_occs(
     }
 }
 
-/// Resolves implicit leading-dot patterns (`.Moved { dx: d }`, `.Idle`) from `checked_ix.switches`.
+/// Resolves implicit leading-dot patterns (`.Moved { dx: d }`, `.Idle`) from `checked_ix.switches`,
+/// routing each pattern to its enclosing `doc_def` in O(P log D) instead of O(D × P).
 priv fn scip_emit_implicit_pats(
     ix: ScipWorkspaceIndex,
     read: K2Read,
     checked_ix: ScipCheckedIndex,
     implicit_pats: [NavImplicitPat],
-    text: str,
-    line_idx: blood.lsp.LineIndex,
-    doc_defs: [u64],
+    def_spans: [ScipDefSpanRow],
+    def_max_hi: [u64],
     test_spans: [NavSpan],
     mut occs: Vec<ScipPendingOcc>,
     mut ext_set: Set<u64>,
     mut ext_defs: Vec<u64>,
 ) {
-    if implicit_pats.len == 0u64 { return }
-    for di in doc_defs {
+    if implicit_pats.len == 0u64 || def_spans.len() == 0u64 { return }
+    let pats_by_def: Map<u64, Vec<u64>> = Map.new()
+    for pi in 0u64..implicit_pats.len() {
+        let anchor = implicit_pats[pi].anchor
+        let k = scip_upper_bound_def_lo(def_spans, anchor.lo)
+        while k > 0u64 {
+            k -= 1u64
+            if def_max_hi[k] < anchor.hi { break }
+            let r = def_spans[k]
+            if r.lo <= anchor.lo && anchor.hi <= r.hi {
+                pats_by_def.push_entry<u64, u64>(r.di, pi)
+            }
+        }
+    }
+    for di in pats_by_def.keys_view() {
+        let .Some(pat_indices) = pats_by_def.get_view(di) else { continue }
         let e = ix.defs[di]
-        if !e.has_span { continue }
         let d = read.defs[e.row]
         if !d.loaded { continue }
         let .Some(facts) = checked_ix.rows.get_view(e.row) else { continue }
@@ -634,8 +925,8 @@ priv fn scip_emit_implicit_pats(
             }
         }
 
-        for ip in implicit_pats {
-            if !(e.span.lo <= ip.anchor.lo && ip.anchor.hi <= e.span.hi) { continue }
+        for pi in pat_indices.view_of() {
+            let ip = implicit_pats[pi]
             let .Some(.Some(eid)) = anchor_to_eid.get_cloned(ip.anchor) else { continue }
             let .Some(entries) = facts.switches.get_view(eid) else { continue }
             if nav_unique_switch_enum(
@@ -647,20 +938,18 @@ priv fn scip_emit_implicit_pats(
                     let target = ix.defs[enum_di]
                     if target.is_upstream && ext_set.insert(enum_di) { ext_defs.push(enum_di) }
                     let test_bit = if scip_span_in_tests(ip.ident_span, test_spans) { blood.scip.ROLE_TEST } else { 0i32 }
-                    scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                        range: scip_span_to_range(line_idx, text, ip.ident_span.lo, ip.ident_span.hi),
-                        symbol: scip_variant_symbol(target.scip_symbol, ip.variant),
-                        symbol_roles: blood.scip.ROLE_READ_ACCESS | test_bit,
-                        syntax_kind: .IdentifierType,
-                    })
+                    scip_push_span_occ(
+                        mut occs, SCIP_PRIO_TYPED_CORE, ip.ident_span.lo, ip.ident_span.hi,
+                        scip_variant_symbol(target.scip_symbol, ip.variant),
+                        blood.scip.ROLE_READ_ACCESS | test_bit, .IdentifierType,
+                    )
                     for pf in ip.fields {
                         let ftest = if scip_span_in_tests(pf.1, test_spans) { blood.scip.ROLE_TEST } else { 0i32 }
-                        scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                            range: scip_span_to_range(line_idx, text, pf.1.lo, pf.1.hi),
-                            symbol: scip_variant_field_symbol(target.scip_symbol, ip.variant, pf.0),
-                            symbol_roles: blood.scip.ROLE_READ_ACCESS | ftest,
-                            syntax_kind: .Identifier,
-                        })
+                        scip_push_span_occ(
+                            mut occs, SCIP_PRIO_TYPED_CORE, pf.1.lo, pf.1.hi,
+                            scip_variant_field_symbol(target.scip_symbol, ip.variant, pf.0),
+                            blood.scip.ROLE_READ_ACCESS | ftest, .Identifier,
+                        )
                     }
                 }
             }
@@ -671,14 +960,15 @@ priv fn scip_emit_implicit_pats(
 /// Emits explicit pattern field refs, type-parameter refs, and local binder definitions & uses.
 priv fn scip_emit_surface_refs(
     ix: ScipWorkspaceIndex,
-    facts: ScipSurfaceFacts,
+    move facts: ScipSurfaceFacts,
     pat_targets: Map<NavSpan, (u64, str)>,
     writes: Set<NavSpan>,
     text: str,
-    line_idx: blood.lsp.LineIndex,
     mut occs: Vec<ScipPendingOcc>,
     mut syms: Vec<blood.scip.SymbolInformation>,
 ) {
+    let test_spans_v = facts.test_spans.view_of()
+
     // Explicit pattern labeled fields (`Point { x: v }`, `Status.Moved { dx: v }`).
     for pf in facts.pat_fields {
         if pat_targets.get_view(pf.pat_span) is .Some(hit) {
@@ -690,26 +980,22 @@ priv fn scip_emit_surface_refs(
             } else {
                 scip_field_symbol(target.scip_symbol, pf.field)
             }
-            let test_bit = if scip_span_in_tests(pf.field_span, facts.test_spans.view_of()) { blood.scip.ROLE_TEST } else { 0i32 }
-            scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                range: scip_span_to_range(line_idx, text, pf.field_span.lo, pf.field_span.hi),
-                symbol: fsym,
-                symbol_roles: blood.scip.ROLE_READ_ACCESS | test_bit,
-                syntax_kind: .Identifier,
-            })
+            let test_bit = if scip_span_in_tests(pf.field_span, test_spans_v) { blood.scip.ROLE_TEST } else { 0i32 }
+            scip_push_span_occ(
+                mut occs, SCIP_PRIO_RESOLVE, pf.field_span.lo, pf.field_span.hi,
+                move fsym, blood.scip.ROLE_READ_ACCESS | test_bit, .Identifier,
+            )
         }
     }
 
     // Generic type-parameter references (`Owner[T]`).
     for tp_ref in facts.type_param_refs {
         if facts.type_param_defs.get_cloned(tp_ref.1) is .Some(gsym) {
-            let test_bit = if scip_span_in_tests(tp_ref.0, facts.test_spans.view_of()) { blood.scip.ROLE_TEST } else { 0i32 }
-            scip_push_occ(mut occs, SCIP_PRIO_LEXICAL, blood.scip.Occurrence {
-                range: scip_span_to_range(line_idx, text, tp_ref.0.lo, tp_ref.0.hi),
-                symbol: gsym,
-                symbol_roles: blood.scip.ROLE_READ_ACCESS | test_bit,
-                syntax_kind: .IdentifierType,
-            })
+            let test_bit = if scip_span_in_tests(tp_ref.0, test_spans_v) { blood.scip.ROLE_TEST } else { 0i32 }
+            scip_push_span_occ(
+                mut occs, SCIP_PRIO_LEXICAL, tp_ref.0.lo, tp_ref.0.hi,
+                move gsym, blood.scip.ROLE_READ_ACCESS | test_bit, .IdentifierType,
+            )
         }
     }
 
@@ -717,18 +1003,17 @@ priv fn scip_emit_surface_refs(
     for sr in facts.self_type_refs {
         if sr.1 < ix.defs.len() {
             let target = ix.defs[sr.1]
-            let test_bit = if scip_span_in_tests(sr.0, facts.test_spans.view_of()) { blood.scip.ROLE_TEST } else { 0i32 }
-            scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                range: scip_span_to_range(line_idx, text, sr.0.lo, sr.0.hi),
-                symbol: target.scip_symbol.clone(),
-                symbol_roles: blood.scip.ROLE_READ_ACCESS | test_bit,
-                syntax_kind: .IdentifierType,
-            })
+            let test_bit = if scip_span_in_tests(sr.0, test_spans_v) { blood.scip.ROLE_TEST } else { 0i32 }
+            scip_push_span_occ(
+                mut occs, SCIP_PRIO_RESOLVE, sr.0.lo, sr.0.hi,
+                target.scip_symbol.clone(), blood.scip.ROLE_READ_ACCESS | test_bit, .IdentifierType,
+            )
         }
     }
 
     // Local & parameter definitions (including unused binders and `Or`-pattern co-bindings) + uses.
-    let local_id_by_def: Map<NavSpan, (str, NavLocalKind)> = Map.new()
+    let (sorted_scopes, scope_max_hi) = scip_prepare_enclosing_scopes(move facts.enclosing_scopes)
+    let local_id_by_def: Map<NavSpan, (str, NavLocalKind)> = Map.with_capacity(facts.local_defs.len())
     let next_local_id: u64 = 0u64
     for ldef in facts.local_defs {
         let is_primary = ldef.span == ldef.canonical_span
@@ -742,7 +1027,9 @@ priv fn scip_emit_surface_refs(
                 .Param => .Parameter
                 .Var => .Variable
             }
-            let encl = scip_enclosing_symbol_for_span(ldef.span, facts.enclosing_scopes.view_of())
+            let encl = scip_enclosing_symbol_for_span(
+                ldef.span, sorted_scopes.view_of(), scope_max_hi.view_of(),
+            )
             syms.push(blood.scip.SymbolInformation {
                 symbol: fresh.clone(),
                 kind: lkind,
@@ -760,42 +1047,42 @@ priv fn scip_emit_surface_refs(
             .SelfParam | .Param => .IdentifierParameter
             .Var => .IdentifierLocal
         }
-        let def_test_bit = if scip_span_in_tests(ldef.span, facts.test_spans.view_of()) { blood.scip.ROLE_TEST } else { 0i32 }
-        scip_push_occ(mut occs, SCIP_PRIO_LEXICAL, blood.scip.Occurrence {
-            range: scip_span_to_range(line_idx, text, ldef.span.lo, ldef.span.hi),
-            symbol: loc_sym,
-            symbol_roles: blood.scip.ROLE_DEFINITION | def_test_bit,
-            syntax_kind: lsx,
-        })
+        let def_test_bit = if scip_span_in_tests(ldef.span, test_spans_v) { blood.scip.ROLE_TEST } else { 0i32 }
+        scip_push_span_occ(
+            mut occs, SCIP_PRIO_LEXICAL, ldef.span.lo, ldef.span.hi,
+            move loc_sym, blood.scip.ROLE_DEFINITION | def_test_bit, lsx,
+        )
     }
 
     for lu in facts.local_uses {
         let (use_sp, def_sp) = lu
         if use_sp == def_sp { continue }
         let .Some((loc_sym, lkind)) = local_id_by_def.get_cloned(def_sp) else { continue }
-        let test_bit = if scip_span_in_tests(use_sp, facts.test_spans.view_of()) { blood.scip.ROLE_TEST } else { 0i32 }
+        let test_bit = if scip_span_in_tests(use_sp, test_spans_v) { blood.scip.ROLE_TEST } else { 0i32 }
         let access_bit = if writes.contains(use_sp) { blood.scip.ROLE_WRITE_ACCESS } else { blood.scip.ROLE_READ_ACCESS }
         let use_sx: blood.scip.SyntaxKind = match lkind {
             .SelfParam | .Param => .IdentifierParameter
             .Var => .IdentifierLocal
         }
-        scip_push_occ(mut occs, SCIP_PRIO_LEXICAL, blood.scip.Occurrence {
-            range: scip_span_to_range(line_idx, text, use_sp.lo, use_sp.hi),
-            symbol: loc_sym,
-            symbol_roles: access_bit | test_bit,
-            syntax_kind: use_sx,
-        })
+        scip_push_span_occ(
+            mut occs, SCIP_PRIO_LEXICAL, use_sp.lo, use_sp.hi,
+            move loc_sym, access_bit | test_bit, use_sx,
+        )
     }
 }
 
-/// Deduplicates occurrences with identical `(range, symbol)` (merging roles/syntax/enclosing_range)
-/// and guarantees strictly non-overlapping ranges across distinct symbols using explicit
-/// definition + source precedence (`TypedCore` > `RefSite` > lexical).
-priv fn scip_merge_occurrences(mut occs: Vec<ScipPendingOcc>) -> Vec<blood.scip.Occurrence> {
+/// Deduplicates occurrences with identical `(lo, hi, symbol)` (merging roles/syntax/enclosing_range),
+/// resolves overlapping spans by explicit definition + source precedence (`TypedCore` > `RefSite`
+/// > lexical), and converts the surviving sorted spans to SCIP `Range`s in one O(N + L) pass.
+priv fn scip_merge_occurrences(mut occs: Vec<ScipPendingOcc>, raw: [u8]) -> Vec<blood.scip.Occurrence> {
     if occs.len() > 1u64 {
         occs.sort_by(|a: ScipPendingOcc, b: ScipPendingOcc| -> Ordering {
-            match blood.scip.compare_ranges(a.occ.range, b.occ.range) {
-                Ordering.Equal => match std.text.cmp(a.occ.symbol, b.occ.symbol) {
+            if a.lo != b.lo {
+                if a.lo < b.lo { Ordering.Less } else { Ordering.Greater }
+            } else if a.hi != b.hi {
+                if a.hi < b.hi { Ordering.Less } else { Ordering.Greater }
+            } else {
+                match std.text.cmp(a.symbol, b.symbol) {
                     Ordering.Equal => if a.priority != b.priority {
                         if a.priority > b.priority { Ordering.Less } else { Ordering.Greater }
                     } else {
@@ -803,7 +1090,6 @@ priv fn scip_merge_occurrences(mut occs: Vec<ScipPendingOcc>) -> Vec<blood.scip.
                     }
                     ord => ord
                 }
-                ord => ord
             }
         })
     }
@@ -811,27 +1097,33 @@ priv fn scip_merge_occurrences(mut occs: Vec<ScipPendingOcc>) -> Vec<blood.scip.
     for item in move std.mem.take(mut occs) {
         if kept.len() > 0u64 {
             let last = kept.len() - 1u64
-            if kept[last].occ.range == item.occ.range && kept[last].occ.symbol == item.occ.symbol {
-                kept[last].occ.symbol_roles = kept[last].occ.symbol_roles | item.occ.symbol_roles
+            let same_span = kept[last].lo == item.lo && kept[last].hi == item.hi
+            if same_span && kept[last].symbol == item.symbol {
+                kept[last].symbol_roles = kept[last].symbol_roles | item.symbol_roles
                 if item.priority > kept[last].priority { kept[last].priority = item.priority }
-                if kept[last].occ.syntax_kind is .Unspecified && !(item.occ.syntax_kind is .Unspecified) {
-                    kept[last].occ.syntax_kind = item.occ.syntax_kind
+                if kept[last].syntax_kind is .Unspecified && !(item.syntax_kind is .Unspecified) {
+                    kept[last].syntax_kind = item.syntax_kind
                 }
-                if kept[last].occ.enclosing_range is .None && item.occ.enclosing_range is .Some(er) {
-                    kept[last].occ.enclosing_range = .Some(er)
+                if !kept[last].has_enclosing && item.has_enclosing {
+                    kept[last].has_enclosing = true
+                    kept[last].enc_lo = item.enc_lo
+                    kept[last].enc_hi = item.enc_hi
                 }
                 continue
             }
-            if kept[last].occ.range.overlaps(item.occ.range) {
-                let last_is_def = (kept[last].occ.symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32
-                let cur_is_def = (item.occ.symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32
+            // Half-open spans `[a.lo, a.hi)` and `[b.lo, b.hi)` overlap iff `a.lo < b.hi && b.lo < a.hi`.
+            if kept[last].lo < item.hi && item.lo < kept[last].hi {
+                let last_is_def = (kept[last].symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32
+                let cur_is_def = (item.symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32
+                let last_encloses = kept[last].lo <= item.lo && item.hi <= kept[last].hi
+                let cur_encloses = item.lo <= kept[last].lo && kept[last].hi <= item.hi
                 let replace = if cur_is_def != last_is_def {
                     cur_is_def
-                } else if kept[last].occ.range == item.occ.range {
+                } else if same_span {
                     item.priority > kept[last].priority
-                } else if kept[last].occ.range.encloses(item.occ.range) {
+                } else if last_encloses {
                     true
-                } else if item.occ.range.encloses(kept[last].occ.range) {
+                } else if cur_encloses {
                     false
                 } else {
                     item.priority > kept[last].priority
@@ -844,9 +1136,37 @@ priv fn scip_merge_occurrences(mut occs: Vec<ScipPendingOcc>) -> Vec<blood.scip.
         }
         kept.push(move item)
     }
+
+    let lt = scip_build_line_table(raw)
     let out: Vec<blood.scip.Occurrence> = Vec.with_capacity(kept.len())
-    for k in move kept { out.push(move k.occ) }
-    blood.scip.sort_occurrences(mut out)
+    let cursor_line: u64 = 0u64
+    let is_sorted = true
+    let has_prev = false
+    let prev_range = blood.scip.Range {}
+    for k in move kept {
+        let range = scip_span_to_range_cursor(lt, raw, k.lo, k.hi, mut cursor_line)
+        let enc: Option<blood.scip.Range> = if k.has_enclosing {
+            let er = scip_span_to_range_with_table(lt, raw, k.enc_lo, k.enc_hi)
+            if er.encloses(range) { .Some(er) } else { .None }
+        } else {
+            .None
+        }
+        if has_prev && blood.scip.compare_ranges(prev_range, range) is Ordering.Greater {
+            is_sorted = false
+        }
+        prev_range = range
+        has_prev = true
+        out.push(blood.scip.Occurrence {
+            range,
+            symbol: move k.symbol,
+            symbol_roles: k.symbol_roles,
+            syntax_kind: k.syntax_kind,
+            enclosing_range: enc,
+        })
+    }
+    if !is_sorted {
+        blood.scip.sort_occurrences(mut out)
+    }
     out
 }
 
@@ -880,14 +1200,14 @@ priv fn scip_build_document(
     text: str,
     req: ScipRequest,
 ) -> ScipDocResult {
-    let line_idx = blood.lsp.LineIndex.build(text)
     let raw = std.bytes.of_str(text)
     let doc_defs = ix.defs_by_path.get_cloned_str(rel) ?? []
     let rel_pkg = ix.pkg_by_path.get_cloned_str(rel) ?? ""
     let trust = ix.trust_by_path.get_cloned_str(rel)
+    let (def_spans, def_max_hi) = scip_sorted_doc_def_spans(ix, doc_defs.view_of())
 
-    let occs: Vec<ScipPendingOcc> = []
-    let syms: Vec<blood.scip.SymbolInformation> = []
+    let occs: Vec<ScipPendingOcc> = Vec.with_capacity(text.len() / 16u64 + 32u64)
+    let syms: Vec<blood.scip.SymbolInformation> = Vec.with_capacity(doc_defs.len() * 4u64 + 16u64)
     let ext_set = Set.new<u64>()
     let ext_defs: Vec<u64> = []
 
@@ -904,14 +1224,14 @@ priv fn scip_build_document(
         Vec<u8>,
     ) = match move surf_opt {
         .Some(surf) => {
-            let item_to_def = scip_pair_surface_items(ix, surf, doc_defs.view_of())
+            let item_to_def = scip_pair_surface_items(surf, def_spans.view_of(), def_max_hi.view_of())
             let se_map = scip_index_surface_exprs(surf)
             let (sfacts, raw_back) = scip_walk_surface(
-                ix, read, surf, rel_pkg, trust, text, move raw, line_idx, item_to_def.view_of(), mut occs, mut syms,
+                ix, read, surf, rel_pkg, trust, text, move raw, item_to_def.view_of(), mut occs, mut syms,
             )
             let surf_slot: Vec<blood.Surface> = [move surf]
             let pt = scip_emit_resolve_refs(
-                ix, read, checked_ix, mut surf_slot, rel, rel_pkg, trust, text, raw_back.view_of(), line_idx,
+                ix, read, checked_ix, mut surf_slot, rel, rel_pkg, trust, text, raw_back.view_of(),
                 item_to_def.view_of(), sfacts.test_spans.view_of(),
                 mut occs, mut ext_set, mut ext_defs,
             )
@@ -926,17 +1246,18 @@ priv fn scip_build_document(
     let enclosing_scopes = surface_facts.enclosing_scopes.clone()
 
     scip_emit_def_and_checked_occs(
-        ix, read, checked_ix, text, raw_v, line_idx, surf_opt2, surf_exprs, doc_defs.view_of(),
+        ix, read, checked_ix, raw_v, surf_opt2, surf_exprs, doc_defs.view_of(),
         mut writes, mut enclosing_scopes, mut occs, mut syms, mut ext_set, mut ext_defs,
     )
     surface_facts.enclosing_scopes = move enclosing_scopes
     scip_emit_implicit_pats(
-        ix, read, checked_ix, surface_facts.implicit_pats.view_of(), text, line_idx,
-        doc_defs.view_of(), surface_facts.test_spans.view_of(), mut occs, mut ext_set, mut ext_defs,
+        ix, read, checked_ix, surface_facts.implicit_pats.view_of(),
+        def_spans.view_of(), def_max_hi.view_of(), surface_facts.test_spans.view_of(),
+        mut occs, mut ext_set, mut ext_defs,
     )
-    scip_emit_surface_refs(ix, surface_facts, pat_targets, writes, text, line_idx, mut occs, mut syms)
+    scip_emit_surface_refs(ix, move surface_facts, pat_targets, writes, text, mut occs, mut syms)
 
-    let final_occs = scip_merge_occurrences(mut occs)
+    let final_occs = scip_merge_occurrences(mut occs, raw_v)
     let final_syms = scip_dedup_symbol_infos(mut syms)
     let occ_count = final_occs.len()
     let sym_count = final_syms.len()

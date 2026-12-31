@@ -689,30 +689,29 @@ test "blood scip indexes multi-package workspace with distinct versions cleanly 
 }
 
 test "blood scip keeps bare is/catch test patterns as nominal refs and merges occurrences by explicit precedence" {
-    let r = blood.scip.Range.single(1i32, 4i32, 9i32)
+    let merge_raw = std.bytes.of_str("line0\n    Target\n")
     let pending: Vec<ScipPendingOcc> = [
         ScipPendingOcc {
-            occ: blood.scip.Occurrence {
-                range: r,
-                symbol: "local 0",
-                symbol_roles: blood.scip.ROLE_READ_ACCESS,
-                syntax_kind: .IdentifierLocal,
-            },
+            lo: 10u64,
+            hi: 16u64,
+            symbol: "local 0",
+            symbol_roles: blood.scip.ROLE_READ_ACCESS,
+            syntax_kind: .IdentifierLocal,
             priority: SCIP_PRIO_LEXICAL,
         },
         ScipPendingOcc {
-            occ: blood.scip.Occurrence {
-                range: r,
-                symbol: "scip-blood blood demo 0.1.0 demo/Target#",
-                symbol_roles: blood.scip.ROLE_READ_ACCESS,
-                syntax_kind: .IdentifierType,
-            },
+            lo: 10u64,
+            hi: 16u64,
+            symbol: "scip-blood blood demo 0.1.0 demo/Target#",
+            symbol_roles: blood.scip.ROLE_READ_ACCESS,
+            syntax_kind: .IdentifierType,
             priority: SCIP_PRIO_TYPED_CORE,
         },
     ]
-    let merged = scip_merge_occurrences(mut pending)
+    let merged = scip_merge_occurrences(mut pending, merge_raw.view_of())
     assert merged.len() == 1u64
     assert merged[0].symbol == "scip-blood blood demo 0.1.0 demo/Target#"
+    assert merged[0].range == blood.scip.Range.single(1i32, 4i32, 10i32)
 
     // Third-party `.blood/pkgs/` definitions are classified as external without becoming `Std`.
     let ext_def = k2_index_row(
@@ -812,10 +811,11 @@ test "blood scip isolates per-file Names across disjoint workspace packages with
 }
 
 test "blood scip handles compound indexed assigns, raw keyword binders, or-pattern co-bindings, and priv impl spans" {
-    // Shared LineIndex UTF-8 coordinates and normalized POSIX/Windows/UNC URIs.
-    let sample_text = "ab\ncd\r\n🚀 x\ry"
-    let lidx = blood.lsp.LineIndex.build(sample_text)
-    assert scip_span_to_range(lidx, sample_text, 12u64, 13u64) == blood.scip.Range.single(2i32, 5i32, 6i32)
+    // UTF-8 line table coordinates (`\n`, `\r\n`, `\r`, multi-byte UTF-8) and normalized URIs.
+    let sample_raw = std.bytes.of_str("ab\ncd\r\n🚀 x\ry")
+    let lt = scip_build_line_table(sample_raw.view_of())
+    assert scip_span_to_range_with_table(lt, sample_raw.view_of(), 12u64, 13u64) == blood.scip.Range.single(2i32, 5i32, 6i32)
+    assert scip_span_to_range_with_table(lt, sample_raw.view_of(), 9u64, 12u64) == blood.scip.Range.single(2i32, 0i32, 5i32)
     assert blood.lsp.path_to_uri_in("/tmp/my repo/../src", .Posix)? == "file:///tmp/src"
     assert blood.lsp.path_to_uri_in("\\\\server\\share\\repo", .Windows)? == "file://server/share/repo"
 

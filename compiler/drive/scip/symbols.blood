@@ -50,6 +50,7 @@ priv struct ScipWorkspaceIndex {
     priv all_defs_by_path: Map<str, Vec<u64>> = Map.new()
     priv pkg_by_path: Map<str, str> = Map.new()
     priv trust_by_path: Map<str, blood.PackageTrust> = Map.new()
+    priv std_prelude: Map<str, str> = Map.new()
 }
 
 /// Encodes a `ScipWorkspaceIndex.defs` index into a non-zero `blood.Hash` sentinel for `blood.Names`.
@@ -170,7 +171,7 @@ priv fn scip_build_file_names(
     blood.Names {
         bindings,
         by_hash: Map.new(),
-        prelude: blood.resolve.std_prelude(),
+        prelude: ix.std_prelude.clone(),
     }
 }
 
@@ -182,11 +183,10 @@ priv fn scip_is_derive_stub(d: K2Def) -> bool {
 /// Anchors physical item span and selection span for `d` directly from `d.anchor` + `d.prefix`
 /// + `blood.parse_item_name_span`. For `impl`, pins `selection_span` strictly to the `impl`
 /// keyword (`item_file_lo..item_file_lo + 4`) so it never overlaps `Trait` / `Self` references.
-priv fn scip_anchor_def(read: K2Read, d: K2Def, allow_span: bool) -> (bool, NavSpan, NavSpan, u64) {
+priv fn scip_anchor_def(full_src: str, d: K2Def, allow_span: bool) -> (bool, NavSpan, NavSpan, u64) {
     let empty = NavSpan {}
     if !allow_span || scip_is_derive_stub(d) { return (false, empty, empty, 0u64) }
     let .Some(a) = d.anchor else { return (false, empty, empty, 0u64) }
-    let full_src = if d.loaded { k2_def_source(read, d) } else { "" }
     let pfx = d.prefix.to_u64()
     let body_lo = if pfx <= full_src.len() && std.text.is_char_boundary(full_src, pfx) { pfx } else { 0u64 }
     let stripped = full_src[body_lo..full_src.len()]
@@ -541,6 +541,70 @@ priv fn scip_symbol_info_for_entry(e: ScipDefEntry) -> blood.scip.SymbolInformat
     }
 }
 
+priv fn scip_build_def_entry(
+    read: K2Read,
+    row: u64,
+    target_set: Set<u64>,
+    upstream_pkgs: Set<str>,
+    priv_types: Set<str>,
+    mut sig_scratch: blood.ParseScratch,
+) -> ScipDefEntry {
+    let d = read.defs[row]
+    let rel = cli_path_key(d.path)
+    let is_up = upstream_pkgs.contains_str(d.name.pkg)
+    let is_target = target_set.contains(row)
+    let (scip_sym, disp_name, is_comp) = scip_format_def_symbol(d, read, read.pkg_versions, priv_types)
+    let owner_name: str = if is_comp {
+        match k2_last_dot(d.name.label) {
+            .Some(dot_at) => d.name.label[0u64..dot_at].clone()
+            .None => ""
+        }
+    } else { "" }
+    let has_self = is_comp && scip_companion_has_self_receiver(d, owner_name, read)
+    let scip_kind = scip_kind_for_tag(d.tag, is_comp, has_self)
+    let syn_kind = scip_syntax_kind_for_tag(d.tag, false)
+
+    let source: str = if d.loaded && (is_target || is_up) {
+        k2_def_source(read, d)
+    } else {
+        ""
+    }
+    let (sig, doc_text): (str, str) = if d.loaded && (is_target || is_up) {
+        let s = extract_def_sig_with_scratch(
+            source, d.display, d.tag, k2_impl_target(read, d), mut sig_scratch,
+        )
+        (s, d.sidecar.docs.clone())
+    } else {
+        (d.display.clone(), "")
+    }
+    let (has_span, span, selection_span, item_file_lo) = scip_anchor_def(source, d, is_target && !is_up)
+
+    ScipDefEntry {
+        row,
+        pkg: d.name.pkg.clone(),
+        ns: d.name.ns.clone(),
+        label: d.name.label.clone(),
+        display: d.display.clone(),
+        rel,
+        tag: d.tag.clone(),
+        is_private: d.private,
+        is_upstream: is_up,
+        is_test: d.tag == "test" || q_is_test_file(d.path),
+        is_companion: is_comp,
+        has_self_receiver: has_self,
+        has_span,
+        span,
+        selection_span,
+        item_file_lo,
+        sig,
+        doc: doc_text,
+        scip_symbol: scip_sym,
+        scip_kind,
+        syntax_kind: syn_kind,
+        display_name: disp_name,
+    }
+}
+
 /// Builds `ScipWorkspaceIndex` over `kept_rows`, resolving companion owners and cross-def
 /// SCIP relationships (`impl`, `layer`, `refined`).
 priv fn scip_build_workspace_index(
@@ -549,10 +613,8 @@ priv fn scip_build_workspace_index(
     target_set: Set<u64>,
     upstream_pkgs: Set<str>,
 ) -> ScipWorkspaceIndex {
-    let ix = ScipWorkspaceIndex {}
-    let sig_scratch = blood.parse_scratch_new()
+    let ix = ScipWorkspaceIndex { std_prelude: blood.resolve.std_prelude() }
     let n_kept = kept_rows.len()
-    ix.defs = Vec.with_capacity(n_kept)
     let by_pkg_ns_label: Map<str, u64> = Map.with_capacity(n_kept)
     let priv_types = Set.new<str>()
     for row in kept_rows {
@@ -565,77 +627,66 @@ priv fn scip_build_workspace_index(
         }
     }
 
-    for out_idx in 0u64..n_kept {
-        let row = kept_rows[out_idx]
-        let d = read.defs[row]
-        let rel = cli_path_key(d.path)
-        let is_up = upstream_pkgs.contains_str(d.name.pkg)
-        let is_target = target_set.contains(row)
-        let (scip_sym, disp_name, is_comp) = scip_format_def_symbol(d, read, read.pkg_versions, priv_types)
-        let owner_name: str = if is_comp {
-            match k2_last_dot(d.name.label) {
-                .Some(dot_at) => d.name.label[0u64..dot_at].clone()
-                .None => ""
+    let built_defs: Vec<ScipDefEntry> = if n_kept >= 256u64 {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let raw_w = std.tasks.Tasks.width()
+            let width = if raw_w < 1u64 { 1u64 } else { raw_w }
+            let n_chunks = width * 4u64
+            let chunk_sz = (n_kept + n_chunks - 1u64) / n_chunks
+            let step = if chunk_sz < 32u64 { 32u64 } else { chunk_sz }
+            let ranges: Vec<(u64, u64)> = []
+            let off: u64 = 0u64
+            while off < n_kept {
+                let hi = if off + step < n_kept { off + step } else { n_kept }
+                ranges.push((off, hi))
+                off = hi
             }
-        } else { "" }
-        let has_self = is_comp && scip_companion_has_self_receiver(d, owner_name, read)
-        let scip_kind = scip_kind_for_tag(d.tag, is_comp, has_self)
-        let syn_kind = scip_syntax_kind_for_tag(d.tag, false)
-
-        let (sig, doc_text): (str, str) = if d.loaded && (is_target || is_up) {
-            let source = k2_def_source(read, d)
-            let s = extract_def_sig_with_scratch(
-                source, d.display, d.tag, k2_impl_target(read, d), mut sig_scratch,
-            )
-            (s, d.sidecar.docs.clone())
-        } else {
-            (d.display.clone(), "")
+            let parts = std.tasks.par_map_dynamic(ranges.view_of(), 1u64, |rg: (u64, u64)| -> Vec<ScipDefEntry> {
+                let scratch = blood.parse_scratch_new()
+                let part: Vec<ScipDefEntry> = Vec.with_capacity(rg.1 - rg.0)
+                for k in rg.0..rg.1 {
+                    part.push(scip_build_def_entry(read, kept_rows[k], target_set, upstream_pkgs, priv_types, mut scratch))
+                }
+                move part
+            })
+            let merged: Vec<ScipDefEntry> = Vec.with_capacity(n_kept)
+            for part in move parts {
+                merged.append_move(move part)
+            }
+            move merged
         }
+    } else {
+        let sig_scratch = blood.parse_scratch_new()
+        let seq: Vec<ScipDefEntry> = Vec.with_capacity(n_kept)
+        for out_idx in 0u64..n_kept {
+            seq.push(scip_build_def_entry(read, kept_rows[out_idx], target_set, upstream_pkgs, priv_types, mut sig_scratch))
+        }
+        move seq
+    }
 
-        let (has_span, span, selection_span, item_file_lo) = scip_anchor_def(read, d, is_target && !is_up)
-
-        ix.row_to_def.insert(row, out_idx)
+    ix.defs = move built_defs
+    ix.row_to_def = Map.with_capacity(n_kept)
+    ix.id_to_def = Map.with_capacity(n_kept)
+    for out_idx in 0u64..n_kept {
+        let e = ix.defs[out_idx]
+        let d = read.defs[e.row]
+        ix.row_to_def.insert(e.row, out_idx)
         if !(d.id.hi == 0u64 && d.id.lo == 0u64) {
             ix.id_to_def.insert(d.id, out_idx)
         }
-        if rel.len() > 0u64 && !is_up {
-            ix.all_defs_by_path.push_entry<str, u64>(rel.clone(), out_idx)
+        if e.rel.len() > 0u64 && !e.is_upstream {
+            ix.all_defs_by_path.push_entry<str, u64>(e.rel.clone(), out_idx)
         }
-        if has_span && rel.len() > 0u64 {
-            ix.defs_by_path.push_entry<str, u64>(rel.clone(), out_idx)
-            if !is_up && !ix.pkg_by_path.contains_str(rel) {
-                ix.pkg_by_path.insert(rel.clone(), d.name.pkg.clone())
-                ix.trust_by_path.insert(rel.clone(), d.trust)
+        if e.has_span && e.rel.len() > 0u64 {
+            ix.defs_by_path.push_entry<str, u64>(e.rel.clone(), out_idx)
+            if !e.is_upstream && !ix.pkg_by_path.contains_str(e.rel) {
+                ix.pkg_by_path.insert(e.rel.clone(), e.pkg.clone())
+                ix.trust_by_path.insert(e.rel.clone(), d.trust)
             }
         }
-        if d.tag == "struct" || d.tag == "enum" || d.tag == "trait" || d.tag == "service" || d.tag == "layer" || d.tag == "refined" || d.tag == "alias" {
-            by_pkg_ns_label.insert("${d.name.pkg}\n${d.name.ns}\n${d.name.label}", out_idx)
+        if e.tag == "struct" || e.tag == "enum" || e.tag == "trait" || e.tag == "service" || e.tag == "layer" || e.tag == "refined" || e.tag == "alias" {
+            by_pkg_ns_label.insert("${e.pkg}\n${e.ns}\n${e.label}", out_idx)
         }
-
-        ix.defs.push(ScipDefEntry {
-            row,
-            pkg: d.name.pkg.clone(),
-            ns: d.name.ns.clone(),
-            label: d.name.label.clone(),
-            display: d.display.clone(),
-            rel,
-            tag: d.tag.clone(),
-            is_private: d.private,
-            is_upstream: is_up,
-            is_test: d.tag == "test" || q_is_test_file(d.path),
-            is_companion: is_comp,
-            has_self_receiver: has_self,
-            has_span,
-            span,
-            selection_span,
-            item_file_lo,
-            sig,
-            doc: doc_text,
-            scip_symbol: scip_sym,
-            scip_kind,
-            syntax_kind: syn_kind,
-            display_name: disp_name,
-        })
     }
 
     // Link companion functions (`Point.sum`) to their owning type (`Point`) so static calls

@@ -46,10 +46,11 @@ priv fn is_simple_ident_byte(b: u8) -> bool {
 
 /// Whether `s` is a valid non-empty `<simple-identifier>`.
 priv fn is_simple_ident(s: str) -> bool {
-    let n = s.len()
+    let b: [u8] = s
+    let n = b.len()
     if n == 0u64 { return false }
     for i in 0u64..n {
-        if !is_simple_ident_byte(s.byte(i)) { return false }
+        if !is_simple_ident_byte(b[i]) { return false }
     }
     true
 }
@@ -57,38 +58,51 @@ priv fn is_simple_ident(s: str) -> bool {
 /// Appends a space-escaped SCIP header token (`scheme`, `manager`, `package-name`, `version`),
 /// doubling spaces and emitting `empty_placeholder` when `s` is empty.
 priv fn push_space_escaped(mut out: std.bytes.Bytes, s: str, empty_placeholder: str) {
-    if s.len() == 0u64 {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0u64 {
         out.push_str(empty_placeholder)
         return
     }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b == ' ' {
-            out.push_byte(' ')
-            out.push_byte(' ')
-        } else {
-            out.push_byte(b)
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == ' ' {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
+            out.push_bytes([' ', ' '])
+            run_start = i + 1u64
         }
     }
+    if run_start < n { out.push_bytes(b[run_start..n]) }
 }
 
 /// Appends a SCIP `<identifier>`: bare if all bytes are `<identifier-character>`, otherwise
 /// wrapped in backticks with inner backticks doubled.
 priv fn push_escaped_ident(mut out: std.bytes.Bytes, name: str) {
-    if is_simple_ident(name) {
-        out.push_str(name)
+    let b: [u8] = name
+    let n = b.len()
+    let simple = n > 0u64
+    if simple {
+        for i in 0u64..n {
+            if !is_simple_ident_byte(b[i]) {
+                simple = false
+                break
+            }
+        }
+    }
+    if simple {
+        out.push_bytes(b)
         return
     }
     out.push_byte('`')
-    for i in 0u64..name.len() {
-        let b = name.byte(i)
-        if b == '`' {
-            out.push_byte('`')
-            out.push_byte('`')
-        } else {
-            out.push_byte(b)
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == '`' {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
+            out.push_bytes(['`', '`'])
+            run_start = i + 1u64
         }
     }
+    if run_start < n { out.push_bytes(b[run_start..n]) }
     out.push_byte('`')
 }
 
@@ -99,19 +113,24 @@ priv fn hex_nibble(n: u8) -> u8 {
 /// Appends an injectively escaped `<method-disambiguator>` using only SCIP
 /// `<identifier-character>` bytes (`$` escapes itself as `$$` and any non-simple byte as `$xx`).
 priv fn push_disambiguator(mut out: std.bytes.Bytes, raw: str) {
-    for i in 0u64..raw.len() {
-        let b = raw.byte(i)
-        if b == '$' {
+    let b: [u8] = raw
+    let n = b.len()
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        let c = b[i]
+        if c == '$' {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
+            out.push_bytes(['$', '$'])
+            run_start = i + 1u64
+        } else if !is_simple_ident_byte(c) {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
             out.push_byte('$')
-            out.push_byte('$')
-        } else if is_simple_ident_byte(b) {
-            out.push_byte(b)
-        } else {
-            out.push_byte('$')
-            out.push_byte(hex_nibble((b >> 4u8) & 15u8))
-            out.push_byte(hex_nibble(b & 15u8))
+            out.push_byte(hex_nibble((c >> 4u8) & 15u8))
+            out.push_byte(hex_nibble(c & 15u8))
+            run_start = i + 1u64
         }
     }
+    if run_start < n { out.push_bytes(b[run_start..n]) }
 }
 
 /// Appends one formatted `Descriptor` onto `out`.
@@ -204,14 +223,25 @@ pub fn push_namespace_descriptors(mut out: Vec<Descriptor>, ns: str) {
 /// Whether `rel` obeys all `Document.relative_path` rules in `scip.proto`:
 /// non-empty, no leading `/`, no `\`, no `//`, no `.` or `..` segments.
 pub fn is_canonical_relative_path(rel: str) -> bool {
-    let n = rel.len()
+    let b: [u8] = rel
+    let n = b.len()
     if n == 0u64 { return false }
-    if rel.byte(0u64) == '/' || rel.byte(n - 1u64) == '/' { return false }
+    if b[0u64] == '/' || b[n - 1u64] == '/' { return false }
+    let seg_start: u64 = 0u64
     for i in 0u64..n {
-        if rel.byte(i) == '\\' { return false }
+        let c = b[i]
+        if c == '\\' { return false }
+        if c == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 { return false }
+            if seg_len == 1u64 && b[seg_start] == '.' { return false }
+            if seg_len == 2u64 && b[seg_start] == '.' && b[seg_start + 1u64] == '.' { return false }
+            seg_start = i + 1u64
+        }
     }
-    for seg in rel.split("/") {
-        if seg.len() == 0u64 || seg == "." || seg == ".." { return false }
-    }
+    let last_len = n - seg_start
+    if last_len == 0u64 { return false }
+    if last_len == 1u64 && b[seg_start] == '.' { return false }
+    if last_len == 2u64 && b[seg_start] == '.' && b[seg_start + 1u64] == '.' { return false }
     true
 }

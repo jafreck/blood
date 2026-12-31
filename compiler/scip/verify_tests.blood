@@ -20,6 +20,14 @@ pub fn Range.multi(start_line: i32, start_char: i32, end_line: i32, end_char: i3
     Range { start_line, start_char, end_line, end_char }
 }
 
+priv fn range_overlaps(a: Range, b: Range) -> bool {
+    let a_before_b_end = a.start_line < b.end_line
+        || (a.start_line == b.end_line && a.start_char < b.end_char)
+    let b_before_a_end = b.start_line < a.end_line
+        || (b.start_line == a.end_line && b.start_char < a.end_char)
+    a_before_b_end && b_before_a_end
+}
+
 priv fn range_is_valid(r: Range) -> bool {
     if r.start_line < 0i32 || r.start_char < 0i32 || r.end_line < 0i32 || r.end_char < 0i32 {
         return false
@@ -213,7 +221,7 @@ pub fn verify_index(idx: Index) -> Vec<VerifyIssue> {
                     push_issue(mut issues, p, "Document.occurrences are not sorted by range")
                 } else if ord is Ordering.Equal && prev_symbol != occ.symbol {
                     push_issue(mut issues, p, "conflicting symbols at identical range: '$prev_symbol' vs '${occ.symbol}'")
-                } else if prev_range.overlaps(r) && prev_symbol != occ.symbol {
+                } else if range_overlaps(prev_range, r) && prev_symbol != occ.symbol {
                     push_issue(mut issues, p, "overlapping occurrences for distinct symbols: '$prev_symbol' vs '${occ.symbol}'")
                 }
             }

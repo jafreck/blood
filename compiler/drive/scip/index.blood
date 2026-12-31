@@ -15,12 +15,78 @@ priv struct ScipSummaryJson {
     priv bytes: u64
 }
 
-priv const SCIP_STREAM_FLUSH_BYTES: u64 = 65_536u64
-priv const SCIP_DOC_BATCH_SIZE: u64 = 32u64
+priv const SCIP_STREAM_FLUSH_BYTES: u64 = 262_144u64
+priv const SCIP_DOC_BATCH_SIZE: u64 = 128u64
 
 priv struct ScipDocInput {
     priv rel: str
     priv text: str
+}
+
+priv enum ScipDocBatchOut {
+    Ready { res: ScipDocResult }
+    Failed { kind: str, message: str }
+}
+
+priv fn scip_index_one_file(
+    ws_ix: ScipWorkspaceIndex,
+    read: K2Read,
+    checked_ix: ScipCheckedIndex,
+    captured_norm: Map<str, blood_core.ContentDigest>,
+    item: ScipDocInput,
+    read_only_store: bool,
+    req: ScipRequest,
+) -> ScipDocBatchOut {
+    match captured_norm.get_cloned_str(item.rel) {
+        .Some(expected_dig) => {
+            let live_dig = blood.query.as_digest(blood.ingest.source_digest(item.text))
+            if live_dig != expected_dig {
+                return .Failed {
+                    kind: "drift",
+                    message: "source file '${item.rel}' changed on disk since store snapshot; re-run `blood scip`",
+                }
+            }
+        }
+        .None => if read_only_store {
+            return .Failed {
+                kind: "store",
+                message: "frozen store is missing recorded digest for '${item.rel}'; run `blood load` or `blood check` first",
+            }
+        }
+    }
+    .Ready { res: scip_build_document(ws_ix, read, checked_ix, item.rel, item.text, req) }
+}
+
+/// Clears per-row `open`/`dots` fields that `blood scip` never reads, reducing peak RSS before
+/// the `.Check` inspection wave allocates its own working set.
+priv fn scip_trim_loaded_rows(mut read: K2Read, rows: [u64]) {
+    for r in rows {
+        if r < read.defs.len() && read.defs[r].loaded {
+            read.defs[r].open = []
+            read.defs[r].dots = []
+            read.defs[r].dot_sites = []
+        }
+    }
+}
+
+/// Releases workspace-wide `K2Read` buffers no longer needed once `ScipWorkspaceIndex` is built.
+priv fn scip_release_unused_read_state(mut read: K2Read) {
+    read.sites = ImportSites {}
+    read.decls = []
+    read.decl_at = Map.new()
+    read.by_display = Map.new()
+    read.public_names = []
+    read.std_pack = .None
+    read.std_files = []
+    read.std_file_at = Map.new()
+    for i in 0u64..read.defs.len() {
+        if read.defs[i].loaded {
+            read.defs[i].source = ""
+            read.defs[i].open = []
+            read.defs[i].dots = []
+            read.defs[i].dot_sites = []
+        }
+    }
 }
 
 /// Computes a canonical `file://` URI for `root` (resolving relative roots against CWD and
@@ -149,6 +215,8 @@ priv fn k2_exec_scip(
     inv: CliInvocation,
     fmt: blood.diag.RenderFormat,
 ) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    read.by_display = Map.new()
+    read.public_names = []
     let ext_sets = scip_external_sets(read)
 
     // 1. Identify target local files and load their definitions + anchors.
@@ -175,6 +243,7 @@ priv fn k2_exec_scip(
     if k2_need_rendered_fmt(mut read, target_rows, true, fmt) is .Some(err) {
         return err
     }
+    scip_trim_loaded_rows(mut read, target_rows.view_of())
 
     // 2. Run ONE parallel `Check` `.TypedCore` inspection wave across target definitions.
     let checked_res: Result<(ScipCheckedIndex, Vec<blood_core.DefId>), blood.query.QueryFault> = try {
@@ -187,8 +256,7 @@ priv fn k2_exec_scip(
         .Err(fault) => return k2_render_query_fault(fault, fmt)
     }
 
-    // 3. Bind and load referenced slot targets, `Check`-discovered `DefId`s, and local `impl` rows
-    // (for cross-file `is_implementation` relationships under path filters).
+    // 3. Bind and load referenced slot targets and `Check`-discovered `DefId`s.
     let extra_set = Set.new<u64>()
     let extra_rows: Vec<u64> = []
     for ti in target_rows {
@@ -201,21 +269,15 @@ priv fn k2_exec_scip(
     for cid in checked_ref_ids {
         let _ = scip_ensure_row_by_id(mut read, cid, ext_sets, mut name_to_row, mut extra_set, mut extra_rows)
     }
-    for decl in read.decls {
-        if ext_sets.external_pkgs.contains_str(decl.name.pkg) || !(decl.key is .Impl { .. }) { continue }
-        let .Some(row) = name_to_row.get_cloned(decl.name) else { continue }
-        if row < read.defs.len() && !read.defs[row].loaded && extra_set.insert(row) {
-            extra_rows.push(row)
-        }
-    }
     if extra_rows.len() > 0u64 {
         if k2_need_rendered_fmt(mut read, extra_rows, false, fmt) is .Some(err) {
             return err
         }
     }
 
-    // Retain target rows, their referenced local/upstream rows, companion owner rows, and local
-    // `impl` rows targeting a kept same-package type (binding their trait targets if needed).
+    // Retain target rows and their referenced local/upstream rows, then scan packed `.Form` blobs
+    // to load only unloaded same-package `impl`s that reference a kept type (avoiding hydrating
+    // every `impl` across the entire workspace on scoped runs).
     let kept_set = Set.new<u64>()
     let kept_rows: Vec<u64> = []
     let kept_std_text: Vec<u64> = []
@@ -230,6 +292,63 @@ priv fn k2_exec_scip(
     for cid in checked_ref_ids {
         if read.by_id.get_cloned(cid) is .Some(to) {
             scip_keep_row(read, to, ext_sets, mut kept_set, mut kept_rows, mut kept_std_text)
+        }
+    }
+
+    let kept_pkgs = Set.new<str>()
+    let want_type_ids: Vec<blood_core.DefId> = []
+    for kr in kept_rows {
+        let d = read.defs[kr]
+        if ext_sets.external_pkgs.contains_str(d.name.pkg) || d.tag == "impl" { continue }
+        let _ = kept_pkgs.insert_str_view(d.name.pkg)
+        if !(d.id.hi == 0u64 && d.id.lo == 0u64) {
+            want_type_ids.push(d.id)
+        }
+    }
+    if want_type_ids.len() > 0u64 {
+        let impl_cand_rows: Vec<u64> = []
+        let impl_cand_set = Set.new<u64>()
+        for decl in read.decls {
+            if !(decl.key is .Impl { .. }) || !kept_pkgs.contains_str(decl.name.pkg) { continue }
+            let .Some(row) = name_to_row.get_cloned(decl.name) else { continue }
+            if row < read.defs.len() && !read.defs[row].loaded && impl_cand_set.insert(row) {
+                impl_cand_rows.push(row)
+            }
+        }
+        if impl_cand_rows.len() > 0u64 {
+            let bind_err: Option<blood.diag.Rendered> = try {
+                k2_bind_rows(mut read, impl_cand_rows.view_of())?
+                .None
+            } catch {
+                fault => .Some(k2_render_query_fault(fault, fmt))
+            }
+            if bind_err is .Some(err) { return err }
+
+            let bound_rows: Vec<u64> = Vec.with_capacity(impl_cand_rows.len())
+            let bound_ids: Vec<blood_core.DefId> = Vec.with_capacity(impl_cand_rows.len())
+            for r in impl_cand_rows {
+                if read.defs[r].bound {
+                    bound_rows.push(r)
+                    bound_ids.push(read.defs[r].id)
+                }
+            }
+            if bound_ids.len() > 0u64 {
+                let scan_res: Result<Vec<u64>, blood.query.QueryFault> = try {
+                    .Ok(read.pin.scan_form_refs(bound_ids.view_of(), want_type_ids.view_of(), [])?)
+                } catch {
+                    fault => .Err(fault)
+                }
+                let matched = match move scan_res {
+                    .Ok(m) => move m
+                    .Err(fault) => return k2_render_query_fault(fault, fmt)
+                }
+                if matched.len() > 0u64 {
+                    let matched_impl_rows: Vec<u64> = [bound_rows[mi] for mi in matched]
+                    if k2_need_rendered_fmt(mut read, matched_impl_rows, false, fmt) is .Some(err) {
+                        return err
+                    }
+                }
+            }
         }
     }
 
@@ -277,8 +396,9 @@ priv fn k2_exec_scip(
         return k2_render_query_fault(.Source(.Superseded), fmt)
     }
 
-    // 4. Build workspace index and normalized captured-file digest map.
+    // 4. Build workspace index, release unneeded `K2Read` buffers, and normalize captured digests.
     let ws_ix = scip_build_workspace_index(read, kept_rows.view_of(), target_set, ext_sets.external_pkgs)
+    scip_release_unused_read_state(mut read)
     let captured_norm: Map<str, blood_core.ContentDigest> = Map.with_capacity(read.captured.len())
     for k in read.captured.keys_view() {
         if read.captured.get_cloned_str(k) is .Some(dig) {
@@ -332,41 +452,31 @@ priv fn k2_exec_scip(
                 std.sys.AtomicFile.abort(move staged)
                 return k2_render_query_message("io", "cannot read source file '$rel'", fmt)
             }
-            match captured_norm.get_cloned_str(rel) {
-                .Some(expected_dig) => {
-                    let live_dig = blood.query.as_digest(blood.ingest.source_digest(text))
-                    if live_dig != expected_dig {
-                        std.sys.AtomicFile.abort(move staged)
-                        return k2_render_query_message(
-                            "drift",
-                            "source file '$rel' changed on disk since store snapshot; re-run `blood scip`",
-                            fmt,
-                        )
-                    }
-                }
-                .None => if inv.read_only_store {
-                    std.sys.AtomicFile.abort(move staged)
-                    return k2_render_query_message(
-                        "store",
-                        "frozen store is missing recorded digest for '$rel'; run `blood load` or `blood check` first",
-                        fmt,
-                    )
-                }
-            }
             batch_inputs.push(ScipDocInput { rel: rel.clone(), text: move text })
         }
 
-        let batch_results: Vec<ScipDocResult> = if batch_inputs.len() >= 2u64 {
+        let batch_results: Vec<ScipDocBatchOut> = if batch_inputs.len() >= 2u64 {
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                std.tasks.par_map_dynamic(batch_inputs.view_of(), 1u64, |item: ScipDocInput| -> ScipDocResult {
-                    scip_build_document(ws_ix, read, checked_ix, item.rel, item.text, req)
+                std.tasks.par_map_dynamic(batch_inputs.view_of(), 1u64, |item: ScipDocInput| -> ScipDocBatchOut {
+                    scip_index_one_file(
+                        ws_ix, read, checked_ix, captured_norm, item, inv.read_only_store, req,
+                    )
                 })
             }
         } else {
-            [scip_build_document(ws_ix, read, checked_ix, batch_inputs[0].rel, batch_inputs[0].text, req)]
+            [scip_index_one_file(
+                ws_ix, read, checked_ix, captured_norm, batch_inputs[0], inv.read_only_store, req,
+            )]
         }
 
-        for res in move batch_results {
+        for item in move batch_results {
+            let res = match move item {
+                .Ready { res } => move res
+                .Failed { kind, message } => {
+                    std.sys.AtomicFile.abort(move staged)
+                    return k2_render_query_message(kind, message, fmt)
+                }
+            }
             writer.push_encoded_document(res.encoded.view_of())
             doc_count += 1u64
             occ_total += res.occurrence_count

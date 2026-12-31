@@ -62,9 +62,7 @@ priv fn scip_emit_type_param_defs(
     generics: Vec<blood.SurfaceGeneric>,
     owner_sym: str,
     base_role: i32,
-    text: str,
     raw: [u8],
-    line_idx: blood.lsp.LineIndex,
     mut occs: Vec<ScipPendingOcc>,
     mut syms: Vec<blood.scip.SymbolInformation>,
     mut facts: ScipSurfaceFacts,
@@ -74,12 +72,9 @@ priv fn scip_emit_type_param_defs(
         let gsp = nav_decl_ident_span(raw, g.span, g.name) ?? nav_span_from_text(g.span)
         let gsym = scip_type_param_symbol(owner_sym, g.name)
         facts.type_param_defs.insert(gsp, gsym.clone())
-        scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-            range: scip_span_to_range(line_idx, text, gsp.lo, gsp.hi),
-            symbol: gsym.clone(),
-            symbol_roles: base_role,
-            syntax_kind: .IdentifierType,
-        })
+        scip_push_span_occ(
+            mut occs, SCIP_PRIO_TYPED_CORE, gsp.lo, gsp.hi, gsym.clone(), base_role, .IdentifierType,
+        )
         syms.push(blood.scip.SymbolInformation {
             symbol: gsym,
             kind: .TypeParameter,
@@ -259,7 +254,6 @@ priv fn scip_emit_namespace_header_occs(
     ns_span: blood.TextSpan,
     text: str,
     raw: [u8],
-    line_idx: blood.lsp.LineIndex,
     mut occs: Vec<ScipPendingOcc>,
 ) {
     let limit = if ns_span.hi.to_u64() <= raw.len { ns_span.hi.to_u64() } else { raw.len }
@@ -276,12 +270,9 @@ priv fn scip_emit_namespace_header_occs(
         descs.push(.Namespace { name: seg_name })
         let sym = blood.scip.format_symbol(coord, descs.view_of())
         if sym.len() > 0u64 {
-            scip_push_occ(mut occs, SCIP_PRIO_RESOLVE, blood.scip.Occurrence {
-                range: scip_span_to_range(line_idx, text, seg.lo, seg.hi),
-                symbol: sym,
-                symbol_roles: blood.scip.ROLE_READ_ACCESS,
-                syntax_kind: .IdentifierNamespace,
-            })
+            scip_push_span_occ(
+                mut occs, SCIP_PRIO_RESOLVE, seg.lo, seg.hi, move sym, blood.scip.ROLE_READ_ACCESS, .IdentifierNamespace,
+            )
         }
     }
 }
@@ -298,7 +289,6 @@ priv fn scip_emit_member_op(
     member_docs: Map<str, str>,
     text: str,
     raw: [u8],
-    line_idx: blood.lsp.LineIndex,
     mut occs: Vec<ScipPendingOcc>,
     mut syms: Vec<blood.scip.SymbolInformation>,
     mut facts: ScipSurfaceFacts,
@@ -307,15 +297,12 @@ priv fn scip_emit_member_op(
     let m_enc = nav_span_from_text(m.span)
     facts.enclosing_scopes.push((m_enc, op_sym.clone()))
     if m.kind is .Fn { generics: mg, .. } | .Sig { generics: mg, .. } {
-        scip_emit_type_param_defs(mg, op_sym, base_role, text, raw, line_idx, mut occs, mut syms, mut facts)
+        scip_emit_type_param_defs(mg, op_sym, base_role, raw, mut occs, mut syms, mut facts)
     }
-    scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-        range: scip_span_to_range(line_idx, text, msp.lo, msp.hi),
-        symbol: op_sym.clone(),
-        symbol_roles: base_role,
-        syntax_kind: .IdentifierFunctionDefinition,
-        enclosing_range: .Some(scip_span_to_range(line_idx, text, m_enc.lo, m_enc.hi)),
-    })
+    scip_push_span_occ_enc(
+        mut occs, SCIP_PRIO_TYPED_CORE, msp.lo, msp.hi, m_enc.lo, m_enc.hi,
+        op_sym.clone(), base_role, .IdentifierFunctionDefinition,
+    )
     syms.push(blood.scip.SymbolInformation {
         symbol: op_sym.clone(),
         documentation: scip_member_docs_vec(member_docs, m.name),
@@ -336,7 +323,6 @@ priv fn scip_walk_surface(
     trust: Option<blood.PackageTrust>,
     text: str,
     move raw_buf: Vec<u8>,
-    line_idx: blood.lsp.LineIndex,
     item_to_def: [Option<u64>],
     mut occs: Vec<ScipPendingOcc>,
     mut syms: Vec<blood.scip.SymbolInformation>,
@@ -348,10 +334,10 @@ priv fn scip_walk_surface(
         let pkg_trust = trust ?? blood.PackageTrust.User
         let coord = scip_pkg_coord(rel_pkg, pkg_trust, read.pkg_versions)
         if surf.ns_span is .Some(nsp) {
-            scip_emit_namespace_header_occs(coord, nsp, text, lex_ctx.raw.view_of(), line_idx, mut occs)
+            scip_emit_namespace_header_occs(coord, nsp, text, lex_ctx.raw.view_of(), mut occs)
         }
         for sc in surf.scopes {
-            scip_emit_namespace_header_occs(coord, sc.span, text, lex_ctx.raw.view_of(), line_idx, mut occs)
+            scip_emit_namespace_header_occs(coord, sc.span, text, lex_ctx.raw.view_of(), mut occs)
         }
     }
 
@@ -381,14 +367,14 @@ priv fn scip_walk_surface(
                 let raw_v = lex_ctx.raw.view_of()
 
                 scip_emit_type_param_defs(
-                    it.generics, owner_sym, base_role, text, raw_v, line_idx,
+                    it.generics, owner_sym, base_role, raw_v,
                     mut occs, mut syms, mut sink.facts,
                 )
 
                 match it.kind {
                     .Fn { generics, .. } | .Sig { generics, .. } => {
                         scip_emit_type_param_defs(
-                            generics, owner_sym, base_role, text, raw_v, line_idx,
+                            generics, owner_sym, base_role, raw_v,
                             mut occs, mut syms, mut sink.facts,
                         )
                     }
@@ -397,13 +383,10 @@ priv fn scip_walk_surface(
                             let fsp = nav_decl_ident_span(raw_v, f.span, f.name) ?? nav_span_from_text(f.span)
                             let fsym = scip_field_symbol(owner_sym, f.name)
                             let enc = nav_span_from_text(f.span)
-                            scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                                range: scip_span_to_range(line_idx, text, fsp.lo, fsp.hi),
-                                symbol: fsym.clone(),
-                                symbol_roles: base_role,
-                                syntax_kind: .Identifier,
-                                enclosing_range: .Some(scip_span_to_range(line_idx, text, enc.lo, enc.hi)),
-                            })
+                            scip_push_span_occ_enc(
+                                mut occs, SCIP_PRIO_TYPED_CORE, fsp.lo, fsp.hi, enc.lo, enc.hi,
+                                fsym.clone(), base_role, .Identifier,
+                            )
                             syms.push(blood.scip.SymbolInformation {
                                 symbol: fsym,
                                 documentation: scip_member_docs_vec(member_docs, f.name),
@@ -418,13 +401,10 @@ priv fn scip_walk_surface(
                             let vsp = nav_decl_ident_span(raw_v, v.span, v.name) ?? nav_span_from_text(v.span)
                             let vsym = scip_variant_symbol(owner_sym, v.name)
                             let venc = nav_span_from_text(v.span)
-                            scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                                range: scip_span_to_range(line_idx, text, vsp.lo, vsp.hi),
-                                symbol: vsym.clone(),
-                                symbol_roles: base_role,
-                                syntax_kind: .IdentifierType,
-                                enclosing_range: .Some(scip_span_to_range(line_idx, text, venc.lo, venc.hi)),
-                            })
+                            scip_push_span_occ_enc(
+                                mut occs, SCIP_PRIO_TYPED_CORE, vsp.lo, vsp.hi, venc.lo, venc.hi,
+                                vsym.clone(), base_role, .IdentifierType,
+                            )
                             syms.push(blood.scip.SymbolInformation {
                                 symbol: vsym,
                                 documentation: scip_member_docs_vec(member_docs, v.name),
@@ -436,12 +416,9 @@ priv fn scip_walk_surface(
                                 if f.name.len() == 0u64 || f.vis_span is .None { continue }
                                 let fsp = nav_decl_ident_span(raw_v, f.span, f.name) ?? nav_span_from_text(f.span)
                                 let fsym = scip_variant_field_symbol(owner_sym, v.name, f.name)
-                                scip_push_occ(mut occs, SCIP_PRIO_TYPED_CORE, blood.scip.Occurrence {
-                                    range: scip_span_to_range(line_idx, text, fsp.lo, fsp.hi),
-                                    symbol: fsym.clone(),
-                                    symbol_roles: base_role,
-                                    syntax_kind: .Identifier,
-                                })
+                                scip_push_span_occ(
+                                    mut occs, SCIP_PRIO_TYPED_CORE, fsp.lo, fsp.hi, fsym.clone(), base_role, .Identifier,
+                                )
                                 syms.push(blood.scip.SymbolInformation {
                                     symbol: fsym,
                                     kind: .Field,
@@ -453,7 +430,7 @@ priv fn scip_walk_surface(
                     }
                     .Trait { generics, members } => {
                         scip_emit_type_param_defs(
-                            generics, owner_sym, base_role, text, raw_v, line_idx,
+                            generics, owner_sym, base_role, raw_v,
                             mut occs, mut syms, mut sink.facts,
                         )
                         for mid in members {
@@ -463,7 +440,7 @@ priv fn scip_walk_surface(
                             if m.name.len() == 0u64 { continue }
                             scip_emit_member_op(
                                 surf, m, scip_op_symbol(owner_sym, m.name), move [], .TraitMethod,
-                                base_role, member_docs, text, raw_v, line_idx, mut occs, mut syms, mut sink.facts,
+                                base_role, member_docs, text, raw_v, mut occs, mut syms, mut sink.facts,
                             )
                         }
                     }
@@ -475,7 +452,7 @@ priv fn scip_walk_surface(
                             if m.name.len() == 0u64 { continue }
                             scip_emit_member_op(
                                 surf, m, scip_op_symbol(owner_sym, m.name), move [], .MethodSpecification,
-                                base_role, member_docs, text, raw_v, line_idx, mut occs, mut syms, mut sink.facts,
+                                base_role, member_docs, text, raw_v, mut occs, mut syms, mut sink.facts,
                             )
                         }
                     }
@@ -489,13 +466,13 @@ priv fn scip_walk_surface(
                             let rels = scip_layer_op_rels(svc_targets.view_of(), m.name)
                             scip_emit_member_op(
                                 surf, m, scip_op_symbol(owner_sym, m.name), move rels, .Method,
-                                base_role, member_docs, text, raw_v, line_idx, mut occs, mut syms, mut sink.facts,
+                                base_role, member_docs, text, raw_v, mut occs, mut syms, mut sink.facts,
                             )
                         }
                     }
                     .Impl { generics, members, .. } => {
                         scip_emit_type_param_defs(
-                            generics, owner_sym, base_role, text, raw_v, line_idx,
+                            generics, owner_sym, base_role, raw_v,
                             mut occs, mut syms, mut sink.facts,
                         )
                         let d = read.defs[owner.row]
@@ -543,7 +520,7 @@ priv fn scip_walk_surface(
                             }
                             scip_emit_member_op(
                                 surf, m, op_sym, move rels, .Method,
-                                base_role, member_docs, text, raw_v, line_idx, mut occs, mut syms, mut sink.facts,
+                                base_role, member_docs, text, raw_v, mut occs, mut syms, mut sink.facts,
                             )
                         }
                     }

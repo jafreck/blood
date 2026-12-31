@@ -150,15 +150,6 @@ pub fn Range.encloses(outer: Range, inner: Range) -> bool {
     start_ok && end_ok
 }
 
-/// Whether two half-open ranges strictly overlap (`a.start < b.end && b.start < a.end`).
-pub fn Range.overlaps(a: Range, b: Range) -> bool {
-    let a_before_b_end = a.start_line < b.end_line
-        || (a.start_line == b.end_line && a.start_char < b.end_char)
-    let b_before_a_end = b.start_line < a.end_line
-        || (b.start_line == a.end_line && b.start_char < a.end_char)
-    a_before_b_end && b_before_a_end
-}
-
 /// `scip.ToolInfo`.
 @derive(Eq, Show)
 pub struct ToolInfo {
