@@ -27,6 +27,7 @@ pub fn query_v2_validate(inv: CliInvocation) -> QueryAdmission {
         // Apple app targets. Its own refusals are the build's.
         Command.Build { .. } => QueryAdmission.Admitted
         Command.Show { .. } => QueryAdmission.Admitted
+        Command.Scip { .. } => QueryAdmission.Admitted
         Command.Query { cmd } => match cmd {
             QueryCmd.Defs { .. } | QueryCmd.Map { .. } => QueryAdmission.Admitted
         }
@@ -36,7 +37,7 @@ pub fn query_v2_validate(inv: CliInvocation) -> QueryAdmission {
         // `test` is routed to `dispatch_test_plan_k2`; `NoStore` verbs are handled before
         // `query_v2_validate` is called.
         .Test | .New | .BuildStdStore | .Run | .Pkg | .Guide
-            | .Cache | .Toolchain | .Update | .Lsp | .Rewrite => .Unsupported
+            | .Cache | .Toolchain | .Update | .Lsp | .Rewrite | .FoldMigration => .Unsupported
     }
 }
 
@@ -60,6 +61,8 @@ pub struct Qv2Prepared {
     checkout: Option<CheckoutIndex> = .None
     /// Which catalog slot supplied `decls` for a `--read-only-store` read (`.Staged` is unchecked).
     priv catalog_slot: CatalogSlot = .Accepted
+    /// Discovered package versions keyed by package name (populated for `blood scip`).
+    priv pkg_versions: Map<str, str> = Map.new()
 }
 
 priv const FROZEN_NO_CATALOG_MESSAGE: str = "neither an accepted nor a matching staged catalog is available for --read-only-store"
@@ -119,7 +122,7 @@ priv fn qv2_query_targets_are_std(files: Vec<str>, paths: Vec<str>, patterns: Ve
 
 /// Whether one CLI word is a `map` graph flag that `QueryCmd.Defs` drops during parsing.
 priv fn qv2_graph_flag_word(tok: str) -> bool {
-    tok == "--deps" || tok == "--hotspots" || tok == "--smells" || tok == "--outline"
+    tok == "--deps" || tok == "--hotspots" || tok == "--outline"
 }
 
 /// Whether `argv` carries a `map` graph flag as a real flag, skipping value operands of
@@ -557,7 +560,7 @@ pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
     let std_cache = lib.pack_path(request.mode)
     let stats = StatCacheV3 {}
     let store_dir = k2_store_dir(db)
-    let reading = cmd is .Show { .. } || cmd is .Query { .. }
+    let reading = cmd is .Show { .. } || cmd is .Query { .. } || cmd is .Scip { .. }
     let policy = if inv.read_only_store { blood.drive.admit.AdmitPolicy.frozen() }
         else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(request.mode)) }
     // `--frozen` never creates a store and never stages working-tree bytes: it reads the accepted
@@ -602,20 +605,26 @@ pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
     request.scope = qv2_scope(cmd, program, lib.packages, request.upstream)
     qv2_pkg_parameters(program.names, capture.delta.pkgs, lib.packages, mut request)
     if frozen_read {
-        let .Some((catalog, catalog_slot)) = accepted_or_staged_catalog(
-            request.cache_dir, blood.query.CacheStamp.of(owner), request, query_std_backing(lib),
-        ) else {
-            return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: FROZEN_NO_CATALOG_MESSAGE }, fmt, 1u8) }
-        }
-        let pin0: Option<blood.query.PinnedCheckout> = try {
-            Option<blood.query.PinnedCheckout>.Some { value: blood.query.PinnedCheckout.open(owner)? }
+        let prepared = try {
+            let (prep, _) = k2_prepare_frozen_from_owner(
+                move owner, cmd, root, branch, lib, move request, program.versions,
+            )?
+            move prep
         } catch {
-            fault => return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_fault(fault, fmt) }
+            K2FrozenPrepareError.NoCatalog =>
+                return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: qv2_host_refused(HostRefusal { text: FROZEN_NO_CATALOG_MESSAGE }, fmt, 1u8) }
+            K2FrozenPrepareError.MissingSites =>
+                return Result<Qv2Prepared, blood.diag.Rendered>.Err {
+                    error: k2_render_query_message(
+                        "store",
+                        "frozen store is missing source anchors or presentation cache; run `blood load` or `blood check` first",
+                        fmt,
+                    ),
+                }
+            K2FrozenPrepareError.PinFailed(fault) =>
+                return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_fault(fault, fmt) }
         }
-        let .Some(pinned) = pin0 else { return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_message("checkout", "the checkout could not be pinned", fmt) } }
-        return Result<Qv2Prepared, blood.diag.Rendered>.Ok {
-            value: Qv2Prepared { pin: pinned, request, lib: lib.clone(), decls: catalog.declarations, sites: ImportSites {}, root: root.clone(), branch, captured_paths: [], captured_digests: [], dirty: false, catalog_slot }
-        }
+        return Result<Qv2Prepared, blood.diag.Rendered>.Ok { value: prepared }
     }
     let capture_fallback = false
     let import_delta = blood.ingest.IngestDelta { ops: [], pkgs: [] }
@@ -655,6 +664,11 @@ pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
     let sites = ImportSites {}
     let decls: Vec<V2Decl> = []
     let patch: Option<Vec<blood_core.EditOp>> = .None
+    if !policy.is_frozen() {
+        if admit_seed_default_std_genesis(mut owner) is .Err(fault) {
+            return .Err(k2_render_query_fault(fault, fmt))
+        }
+    }
     if patch is .None { patch = lib.overlay(mut disk, root, std_cache, cmd, mut owner, import_delta, workers, program.names, mut decls, mut sites, import_test_paths) }
     let imported = if patch is .Some(edits) { edits } else {
         let loaded = try { lib.load(mut disk, std_cache)?; true } catch {
@@ -751,7 +765,7 @@ pub fn qv2_prepare(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
     let .Some(pin) = pin0 else { return Result<Qv2Prepared, blood.diag.Rendered>.Err { error: k2_render_query_message("checkout", "the checkout could not be pinned", fmt) } }
     Result<Qv2Prepared, blood.diag.Rendered>.Ok {
         value: Qv2Prepared {
-            pin, request, lib: lib.clone(), decls, sites, root: root.clone(), branch, captured_paths, captured_digests, dirty, checkout
+            pin, request, lib: lib.clone(), decls, sites, root: root.clone(), branch, captured_paths, captured_digests, dirty, checkout, pkg_versions: program.versions
         }
     }
 }
@@ -789,6 +803,7 @@ pub fn qv2_accept(inv: CliInvocation, root: str, mut lib: QueryStd, identity: bl
             let packed = CheckoutCatalog { declarations: move decls, runtime: move target.runtime }
             let img = pack_catalog_with(sites.library, move packed)
             img.pkg_params = catalog_pkg_params(request.parameters)
+            img.refs = std.mem.take(mut sites.catalog_refs)
             .Some(move img)
         }
         .None => .None

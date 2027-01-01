@@ -1,0 +1,1033 @@
+/// Shared neutral `blood.Surface` lexical-scope and pattern-projection walker for `blood lsp`
+/// and `blood scip`.
+///
+/// Owns one canonical traversal over `SurfaceItem`, `SurfaceExpr`, `SurfacePat`, and `SurfaceTy`
+/// (including lexical locals, `Or`-pattern co-bindings, generic type parameters, `if is`/`while is`/
+/// `&&`/`||` condition bindings, `TailLoop` init binders, `LayerLet` state, and implicit
+/// leading-dot pattern projection steps). Consumer-specific resolution lives in `NavSurfaceSink`
+/// implementations in `compiler/drive/lsp/nav.blood` and `compiler/drive/scip/surface.blood`.
+namespace blood.drive
+
+priv const NAV_SURF_MAX_DEPTH: u32 = 256u32
+
+/// Category of a local binder declaration.
+@derive(Copy, Eq)
+priv enum NavLocalKind {
+    Var
+    Param
+    SelfParam
+}
+
+/// A local parameter or variable binder declaration discovered during surface walking.
+///
+/// For `Or`-pattern secondary alternatives (`match x { .A(v) | .B(v) => v }`), `canonical_span`
+/// points to the primary alternative's binder span so every alternative shares one symbol.
+@derive(Copy, Eq)
+priv struct NavLocalDef {
+    priv span: NavSpan
+    priv kind: NavLocalKind
+    priv canonical_span: NavSpan
+}
+
+/// An implicit leading-dot pattern (`.Idle`, `.Moved { dx: d }`) anchored to its enclosing
+/// `match`, `is`, `try`, or `let`-pattern expression.
+priv struct NavImplicitPat {
+    priv anchor: NavSpan
+    /// Byte offset of the leading `.` token.
+    priv dot_lo: u64
+    /// Byte span of the variant identifier (`Idle`, `Moved`) after `.`.
+    priv ident_span: NavSpan
+    priv variant: str
+    priv steps: Vec<NavPatStep>
+    priv fields: Vec<(str, NavSpan)> = []
+}
+
+/// Explicit labeled field inside a struct or variant pattern (`Point { x: v }`).
+priv struct NavPatFieldRef {
+    priv pat_span: NavSpan
+    priv field: str
+    priv field_span: NavSpan
+}
+
+@derive(Copy, Eq)
+priv enum NavPatMode {
+    Test
+    Binder
+}
+
+@derive(Copy, Eq)
+priv enum NavPatEmit {
+    Full
+    BindOnly
+}
+
+/// Consumer callbacks invoked during a shared `nav_surf_walk_item` pass.
+priv trait NavSurfaceSink {
+    fn on_type_path(mut s: Self, ctx: NavSurfCtx, item_ns: str, name: str, span: blood.TextSpan, tp_def: Option<NavSpan>)
+    fn on_pat_path(mut s: Self, ctx: NavSurfCtx, item_ns: str, name: str, span: blood.TextSpan)
+    fn on_pat_field(mut s: Self, pat_span: NavSpan, field: str, field_span: NavSpan)
+    fn on_implicit_pat(mut s: Self, move pat: NavImplicitPat)
+    fn on_local_def(mut s: Self, def: NavLocalDef)
+    fn on_local_use(mut s: Self, use_span: NavSpan, def_span: NavSpan)
+    fn on_provide_service(mut s: Self, ctx: NavSurfCtx, item_ns: str, name: str, span: blood.TextSpan)
+    fn on_write_place(mut s: Self, surf: blood.Surface, expr: blood.SurfaceExprId)
+    fn param_kind(s: Self, surf: blood.Surface, index: u64, ty: blood.SurfaceTyId) -> NavLocalKind
+    fn enter_item(mut s: Self, surf: blood.Surface, item_ns: str, item: blood.SurfaceItem, is_member: bool)
+    fn leave_item(mut s: Self)
+    fn enter_impl_header(mut s: Self, ctx: NavSurfCtx, surf: blood.Surface, item_ns: str, for_ty: blood.SurfaceTyId)
+    fn before_impl_for_ty(mut s: Self)
+    fn after_impl_for_ty(mut s: Self)
+    fn leave_impl_header(mut s: Self)
+    fn wants_try_pat_anchor(s: Self) -> bool
+    fn wants_pat_fields(s: Self) -> bool
+}
+
+/// Lexical scope and pattern-projection state carried across one `Surface` walk.
+priv struct NavSurfCtx {
+    priv raw: Vec<u8>
+    /// In-scope `(name, binder_span)` stack; newest/innermost binding is last.
+    priv locals: Vec<(str, NavSpan)> = []
+    /// In-scope `(name, decl_span)` generic type parameters.
+    priv type_params: Vec<(str, NavSpan)> = []
+    /// Active enclosing `match`/`is`/`try`/`let`-pattern span for implicit `.Variant` patterns.
+    priv pat_anchor: Option<NavSpan> = .None
+    /// Active projection steps below `pat_anchor`'s scrutinee.
+    priv pat_steps: Vec<NavPatStep> = []
+    /// When walking secondary `Or`-pattern alternatives, primary-alternative `(name, def_span)`
+    /// bindings so secondary alternatives co-bind to the same canonical local span.
+    priv or_primary_mark: Option<(u64, u64)> = .None
+}
+
+priv struct NavPatScope {
+    priv anchor: Option<NavSpan>
+    priv steps: Vec<NavPatStep>
+}
+
+priv fn nav_surf_push_pat_scope(mut ctx: NavSurfCtx, anchor: Option<NavSpan>) -> NavPatScope {
+    let prev = NavPatScope {
+        anchor: ctx.pat_anchor,
+        steps: std.mem.take(mut ctx.pat_steps),
+    }
+    ctx.pat_anchor = anchor
+    prev
+}
+
+priv fn nav_surf_pop_pat_scope(mut ctx: NavSurfCtx, move scope: NavPatScope) {
+    ctx.pat_anchor = scope.anchor
+    ctx.pat_steps = move scope.steps
+}
+
+priv fn nav_surf_lookup_local(ctx: NavSurfCtx, name: str) -> Option<NavSpan> {
+    let i = ctx.locals.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.locals[i].0 == name { return .Some(ctx.locals[i].1) }
+    }
+    .None
+}
+
+priv fn nav_surf_lookup_or_primary(ctx: NavSurfCtx, name: str) -> Option<NavSpan> {
+    let .Some((lo, hi)) = ctx.or_primary_mark else { return .None }
+    let i = if hi <= ctx.locals.len() { hi } else { ctx.locals.len() }
+    while i > lo {
+        i -= 1u64
+        if ctx.locals[i].0 == name { return .Some(ctx.locals[i].1) }
+    }
+    .None
+}
+
+priv fn nav_surf_lookup_tp(ctx: NavSurfCtx, name: str) -> Option<NavSpan> {
+    let i = ctx.type_params.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ctx.type_params[i].0 == name { return .Some(ctx.type_params[i].1) }
+    }
+    .None
+}
+
+priv fn nav_surf_bind_local<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    name: str,
+    sp: NavSpan,
+    kind: NavLocalKind,
+) {
+    if name.len() == 0u64 || name == "_" || sp.lo >= sp.hi { return }
+    let canonical = nav_surf_lookup_or_primary(ctx, name) ?? sp
+    sink.on_local_def(NavLocalDef { span: sp, kind, canonical_span: canonical })
+    if ctx.or_primary_mark is .None {
+        ctx.locals.push((name.clone(), sp))
+    }
+}
+
+priv fn nav_surf_truncate_locals(mut ctx: NavSurfCtx, mark: u64) {
+    while ctx.locals.len() > mark {
+        let _ = ctx.locals.pop() ?? break
+    }
+}
+
+priv fn nav_surf_truncate_tps(mut ctx: NavSurfCtx, mark: u64) {
+    while ctx.type_params.len() > mark {
+        let _ = ctx.type_params.pop() ?? break
+    }
+}
+
+priv fn nav_surf_push_generics(mut ctx: NavSurfCtx, generics: Vec<blood.SurfaceGeneric>) {
+    for g in generics {
+        if g.name.len() > 0u64 {
+            let sp = nav_decl_ident_span(ctx.raw.view_of(), g.span, g.name)
+                ?? nav_span_from_text(g.span)
+            ctx.type_params.push((g.name.clone(), sp))
+        }
+    }
+}
+
+priv fn nav_surf_walk_generic_bounds<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    depth: u32,
+) {
+    for g in generics {
+        for b in g.bounds { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, b, depth) }
+        for r in g.relaxed { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, r, depth) }
+        if g.default is .Some(d) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, d, depth) }
+    }
+}
+
+priv fn nav_surf_walk_generics<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    depth: u32,
+) {
+    nav_surf_push_generics(mut ctx, generics)
+    nav_surf_walk_generic_bounds(mut ctx, mut sink, surf, item_ns, generics, depth)
+}
+
+priv fn nav_surf_walk_fails_row<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    fails_row: blood.FailsRow,
+    depth: u32,
+) {
+    match fails_row {
+        .None => ()
+        .Declared { errors } | .Forwarded { errors } => {
+            for e in errors { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, e, depth) }
+        }
+    }
+}
+
+priv fn nav_surf_walk_ty<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    tid: blood.SurfaceTyId,
+    depth: u32,
+) {
+    if depth >= NAV_SURF_MAX_DEPTH { return }
+    let idx = blood.Ordinal.index(tid)
+    if idx >= surf.types.len() { return }
+    let node = surf.types[idx]
+    let next = depth + 1u32
+    match node.kind {
+        .Unit | .Simd { .. } => ()
+        .Path { name, args } => {
+            let tp_def: Option<NavSpan> = if !name.contains(".") { nav_surf_lookup_tp(ctx, name) } else { .None }
+            sink.on_type_path(ctx, item_ns, name, node.span, tp_def)
+            for a in args { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, a, next) }
+        }
+        .Slice { elem } | .Buf { elem } | .Array { elem, .. } | .View { elem } =>
+            nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, elem, next)
+        .Any { ty } => nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, ty, next)
+        .Tuple { items } => {
+            for it in items { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, it, next) }
+        }
+        .Fn { params, ret } => {
+            for p in params { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, p.ty, next) }
+            if ret is .Some(r) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, r, next) }
+        }
+        .Closure { params, ret, .. } => {
+            for p in params { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, p.ty, next) }
+            if ret is .Some(r) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, r, next) }
+        }
+        .Splice { expr } => nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, expr, next)
+    }
+}
+
+priv fn nav_surf_walk_pat<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    pid: blood.SurfacePatId,
+    mode: NavPatMode,
+    bind_locals: bool,
+    emit: NavPatEmit,
+    depth: u32,
+) {
+    if depth >= NAV_SURF_MAX_DEPTH { return }
+    let idx = blood.Ordinal.index(pid)
+    if idx >= surf.pats.len() { return }
+    let pat = surf.pats[idx]
+    let next = depth + 1u32
+    let is_test = mode is .Test
+    let emit_heads = emit is .Full
+    match pat.kind {
+        .Wildcard | .Lit { .. } => ()
+        .Name { path } => {
+            if !path.contains(".") && !path.starts_with(".") {
+                if is_test && blood.pat_bare_name(path) {
+                    if emit_heads { sink.on_pat_path(ctx, item_ns, path, pat.span) }
+                } else if bind_locals {
+                    if nav_head_span(ctx.raw.view_of(), pat.span) is .Some(sp) {
+                        nav_surf_bind_local(mut ctx, mut sink, path, sp, .Var)
+                    }
+                }
+            } else if emit_heads {
+                if path.starts_with(".") && is_test {
+                    if ctx.pat_anchor is .Some(anchor) {
+                        let vname = path[1u64..path.len()]
+                        if vname.len() > 0u64 && !vname.contains(".") {
+                            if nav_implicit_head_span(ctx.raw.view_of(), pat.span) is .Some((dot_lo, ident_span)) {
+                                sink.on_implicit_pat(NavImplicitPat {
+                                    anchor,
+                                    dot_lo,
+                                    ident_span,
+                                    variant: vname.clone(),
+                                    steps: ctx.pat_steps.clone(),
+                                })
+                            }
+                        }
+                    }
+                } else {
+                    sink.on_pat_path(ctx, item_ns, path, pat.span)
+                }
+            }
+        }
+        .Typed { name, path, ty_span } => {
+            if bind_locals && name is .Some(n) {
+                let sp = nav_head_span(ctx.raw.view_of(), pat.span) ?? nav_span_from_text(pat.span)
+                nav_surf_bind_local(mut ctx, mut sink, n, sp, .Var)
+            }
+            if emit_heads {
+                sink.on_pat_path(ctx, item_ns, path, ty_span)
+            }
+        }
+        .Variant { path, fields, .. } => {
+            let leading = path.starts_with(".")
+            let want_fields = sink.wants_pat_fields()
+            if emit_heads {
+                if !leading && !blood.resolve.pat_bare_positional(path, fields) {
+                    sink.on_pat_path(ctx, item_ns, path, pat.span)
+                }
+                if leading && is_test {
+                    if ctx.pat_anchor is .Some(anchor) {
+                        let vname = path[1u64..path.len()]
+                        if vname.len() > 0u64 && !vname.contains(".") {
+                            if nav_implicit_head_span(ctx.raw.view_of(), pat.span) is .Some((dot_lo, ident_span)) {
+                                let fspans: Vec<(str, NavSpan)> = []
+                                if want_fields {
+                                    for pf in fields {
+                                        if !pf.shorthand && pf.name.len() > 0u64 {
+                                            let child_i = blood.Ordinal.index(pf.pat)
+                                            if child_i < surf.pats.len() {
+                                                if nav_labeled_field_span(ctx.raw.view_of(), surf.pats[child_i].span.lo.to_u64(), pf.name) is .Some(fsp) {
+                                                    fspans.push((pf.name.clone(), fsp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                sink.on_implicit_pat(NavImplicitPat {
+                                    anchor,
+                                    dot_lo,
+                                    ident_span,
+                                    variant: vname.clone(),
+                                    steps: ctx.pat_steps.clone(),
+                                    fields: move fspans,
+                                })
+                            }
+                        }
+                    }
+                } else if !leading && want_fields {
+                    let pat_sp = nav_span_from_text(pat.span)
+                    for pf in fields {
+                        if !pf.shorthand && pf.name.len() > 0u64 {
+                            let child_i = blood.Ordinal.index(pf.pat)
+                            if child_i < surf.pats.len() {
+                                if nav_labeled_field_span(ctx.raw.view_of(), surf.pats[child_i].span.lo.to_u64(), pf.name) is .Some(fsp) {
+                                    sink.on_pat_field(pat_sp, pf.name, fsp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if fields.len() > 0u64 && emit_heads && ctx.pat_anchor is .Some(_) {
+                let seg = nav_last_segment(path)
+                let head = if leading && seg.starts_with(".") { seg[1u64..seg.len()].clone() } else { seg }
+                let step_mark = ctx.pat_steps.len()
+                for fi in 0u64..fields.len() {
+                    let pf = fields[fi]
+                    let fname = if pf.name.len() > 0u64 { pf.name.clone() } else { "$fi" }
+                    ctx.pat_steps.push(.Field {
+                        head: head.clone(),
+                        field: move fname,
+                        head_kind: if leading { .VariantOnly } else { .Qualified },
+                    })
+                    let child_mode: NavPatMode = if is_test && !pf.shorthand { .Test } else { .Binder }
+                    nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, pf.pat, child_mode, bind_locals, emit, next)
+                    ctx.pat_steps.truncate(step_mark)
+                }
+            } else {
+                for pf in fields {
+                    let child_mode: NavPatMode = if is_test && !pf.shorthand { .Test } else { .Binder }
+                    nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, pf.pat, child_mode, bind_locals, emit, next)
+                }
+            }
+        }
+        .Tuple { items } => {
+            if items.len() > 0u64 && emit_heads && ctx.pat_anchor is .Some(_) {
+                let step_mark = ctx.pat_steps.len()
+                for i in 0u64..items.len() {
+                    ctx.pat_steps.push(.Tuple { index: i })
+                    nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, items[i], mode, bind_locals, emit, next)
+                    ctx.pat_steps.truncate(step_mark)
+                }
+            } else {
+                for it in items {
+                    nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, it, mode, bind_locals, emit, next)
+                }
+            }
+        }
+        .Or { alts } => {
+            let before = ctx.locals.len()
+            let prev_or = ctx.or_primary_mark
+            for k in 0u64..alts.len() {
+                if k == 0u64 {
+                    nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, alts[k], mode, bind_locals, emit, next)
+                    if bind_locals && prev_or is .None {
+                        ctx.or_primary_mark = .Some((before, ctx.locals.len()))
+                    }
+                } else {
+                    nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, alts[k], mode, bind_locals, emit, next)
+                }
+            }
+            ctx.or_primary_mark = prev_or
+        }
+        .Splice { expr } => {
+            if emit_heads {
+                let scope = nav_surf_push_pat_scope(mut ctx, .None)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, expr, next)
+                nav_surf_pop_pat_scope(mut ctx, move scope)
+            }
+        }
+        .QuoteVariant { owner, variant, fields, .. } => {
+            let scope = nav_surf_push_pat_scope(mut ctx, .None)
+            if emit_heads {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, owner, next)
+                if variant is .Some(v) {
+                    nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, v, next)
+                }
+            }
+            for f in fields {
+                let child_mode: NavPatMode = if is_test && !f.shorthand { .Test } else { .Binder }
+                nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, f.pat, child_mode, bind_locals, emit, next)
+            }
+            nav_surf_pop_pat_scope(mut ctx, move scope)
+        }
+    }
+}
+
+priv fn nav_surf_bind_cond_true<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    eid: blood.SurfaceExprId,
+    depth: u32,
+) {
+    if depth >= NAV_SURF_MAX_DEPTH { return }
+    let idx = blood.resolve.peel_single_block(surf, eid, NAV_SURF_MAX_DEPTH.to_u64()).index()
+    if idx >= surf.exprs.len() { return }
+    let next = depth + 1u32
+    match surf.exprs[idx].kind {
+        .Is { pat, .. } => nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, pat, .Test, true, .BindOnly, next)
+        .Binary { op: std.meta.BinOp.And, lhs, rhs } => {
+            nav_surf_bind_cond_true(mut ctx, mut sink, surf, item_ns, lhs, next)
+            nav_surf_bind_cond_true(mut ctx, mut sink, surf, item_ns, rhs, next)
+        }
+        _ => ()
+    }
+}
+
+priv fn nav_surf_bind_cond_or<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    eid: blood.SurfaceExprId,
+    depth: u32,
+) {
+    if depth >= NAV_SURF_MAX_DEPTH { return }
+    let idx = blood.resolve.peel_single_block(surf, eid, NAV_SURF_MAX_DEPTH.to_u64()).index()
+    if idx >= surf.exprs.len() { return }
+    let next = depth + 1u32
+    match surf.exprs[idx].kind {
+        .Unary { op: std.meta.UnOp.Not, operand } => {
+            let oidx = blood.resolve.peel_single_block(surf, operand, NAV_SURF_MAX_DEPTH.to_u64()).index()
+            if oidx < surf.exprs.len() && surf.exprs[oidx].kind is .Is { pat, .. } {
+                nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, pat, .Test, true, .BindOnly, next)
+            }
+        }
+        .Binary { op: std.meta.BinOp.Or, lhs, rhs } => {
+            nav_surf_bind_cond_or(mut ctx, mut sink, surf, item_ns, lhs, next)
+            nav_surf_bind_cond_or(mut ctx, mut sink, surf, item_ns, rhs, next)
+        }
+        _ => ()
+    }
+}
+
+priv fn nav_surf_walk_arms<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    arms: Vec<blood.SurfaceArm>,
+    pat_anchor: Option<NavSpan>,
+    depth: u32,
+) {
+    for arm in arms {
+        let mark = ctx.locals.len()
+        let scope = nav_surf_push_pat_scope(mut ctx, pat_anchor)
+        nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, arm.pat, .Test, true, .Full, depth)
+        nav_surf_pop_pat_scope(mut ctx, move scope)
+        if arm.guard is .Some(g) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, g, depth) }
+        nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, arm.body, depth)
+        nav_surf_truncate_locals(mut ctx, mark)
+    }
+}
+
+priv fn nav_surf_walk_expr<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    eid: blood.SurfaceExprId,
+    depth: u32,
+) {
+    if depth >= NAV_SURF_MAX_DEPTH { return }
+    let chain_mark = ctx.locals.len()
+    let cur = eid
+    let steps: u64 = 0u64
+    let max_steps = surf.exprs.len()
+    loop {
+        let idx = blood.Ordinal.index(cur)
+        if idx >= max_steps || steps >= max_steps { break }
+        steps += 1u64
+        let expr = surf.exprs[idx]
+        let next = depth + 1u32
+        match expr.kind {
+            .Lit { .. } | .Pinned { .. } | .ImplicitVariant { .. } => ()
+            .Path { name } => {
+                if nav_surf_lookup_local(ctx, name) is .Some(def_sp) {
+                    let use_sp = nav_span_from_text(expr.span)
+                    if use_sp.lo < use_sp.hi { sink.on_local_use(use_sp, def_sp) }
+                }
+            }
+            .Format { parts, .. } => {
+                for part in parts {
+                    if part is .Hole { expr: he } {
+                        nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, he, next)
+                    }
+                }
+            }
+            .TaggedFormat { tag, parts, .. } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, tag, next)
+                for part in parts {
+                    if part is .Hole { expr: he } {
+                        nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, he, next)
+                    }
+                }
+            }
+            .Unary { operand, .. } | .Propagate { operand } | .TryResult { operand } =>
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, operand, next)
+            .Fail { value } | .Move { value } | .Repeat { value, .. } =>
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+            .Assert { cond } => nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, cond, next)
+            .Fork { body } | .Scope { body, .. } | .Quote { body } =>
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+            .Splice { expr: se } | .SpliceList { expr: se } =>
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, se, next)
+            .Return { value } | .Break { value } => {
+                if value is .Some(v) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, v, next) }
+            }
+            .Binary { op, lhs, rhs } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, lhs, next)
+                match op {
+                    std.meta.BinOp.And => {
+                        let mark = ctx.locals.len()
+                        nav_surf_bind_cond_true(mut ctx, mut sink, surf, item_ns, lhs, next)
+                        nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, rhs, next)
+                        nav_surf_truncate_locals(mut ctx, mark)
+                    }
+                    std.meta.BinOp.Or => {
+                        let mark = ctx.locals.len()
+                        nav_surf_bind_cond_or(mut ctx, mut sink, surf, item_ns, lhs, next)
+                        nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, rhs, next)
+                        nav_surf_truncate_locals(mut ctx, mark)
+                    }
+                    _ => nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, rhs, next)
+                }
+            }
+            .Field { base, .. } => nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, base, next)
+            .Call { callee, type_args, args } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, callee, next)
+                for t in type_args { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+                for a in args {
+                    if a.binder is .Mut { sink.on_write_place(surf, a.value) }
+                    nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, a.value, next)
+                }
+            }
+            .DotCall { recv, type_args, args, .. } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, recv, next)
+                for t in type_args { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+                for a in args {
+                    if a.binder is .Mut { sink.on_write_place(surf, a.value) }
+                    nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, a.value, next)
+                }
+            }
+            .Applied { base, type_args } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, base, next)
+                for t in type_args { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+            }
+            .Index { base, index } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, base, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, index, next)
+            }
+            .ByteSlice { base, lo, hi } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, base, next)
+                if lo is .Some(l) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, l, next) }
+                if hi is .Some(h) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, h, next) }
+            }
+            .Is { value, pat } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+                let scope = nav_surf_push_pat_scope(mut ctx, .Some(nav_span_from_text(expr.span)))
+                nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, pat, .Test, false, .Full, next)
+                nav_surf_pop_pat_scope(mut ctx, move scope)
+            }
+            .Closure { params, ret, body } => {
+                for p in params {
+                    if p.ty is .Some(t) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+                }
+                if ret is .Some(r) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, r, next) }
+                let mark = ctx.locals.len()
+                for p in params {
+                    if nav_param_name_span(ctx.raw.view_of(), p.span, p.name) is .Some(sp) {
+                        nav_surf_bind_local(mut ctx, mut sink, p.name, sp, .Param)
+                    }
+                }
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+                nav_surf_truncate_locals(mut ctx, mark)
+            }
+            .Provide { items, body } => {
+                for it in items {
+                    let vi = blood.Ordinal.index(it.value)
+                    if vi < surf.exprs.len() && surf.exprs[vi].kind is .Assign { place, value } {
+                        let pi = blood.Ordinal.index(place)
+                        if pi < surf.exprs.len() && blood.resolve.segments(surf, place) is .Some(parts) {
+                            let name = std.text.join(parts, ".")
+                            sink.on_provide_service(ctx, item_ns, name, surf.exprs[pi].span)
+                        } else {
+                            nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, place, next)
+                        }
+                        nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+                    } else {
+                        nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, it.value, next)
+                    }
+                }
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+            }
+            .Hole { ty, .. } => {
+                if ty is .Some(t) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+            }
+            .QuoteRecord { head, fields } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, head, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, fields, next)
+            }
+            .SpliceField { base, name } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, base, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, name, next)
+            }
+            .QuoteMatch { scrutinee, arms } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, scrutinee, next)
+                for qa in arms {
+                    match qa {
+                        .Arm { arm } => {
+                            let mark = ctx.locals.len()
+                            nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, arm.pat, .Test, true, .Full, next)
+                            if arm.guard is .Some(g) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, g, next) }
+                            nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, arm.body, next)
+                            nav_surf_truncate_locals(mut ctx, mark)
+                        }
+                        .Splice { expr: se } => nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, se, next)
+                    }
+                }
+            }
+            .Construct { head, fields, update } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, head, next)
+                for f in fields { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, f.value, next) }
+                if update is .Some(u) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, u, next) }
+            }
+            .Default { operand, fallback } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, operand, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, fallback, next)
+            }
+            .Assign { place, value } => {
+                sink.on_write_place(surf, place)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, place, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+            }
+            .List { items } | .Tuple { items } => {
+                for it in items { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, it, next) }
+            }
+            .All { arms } | .Race { arms, .. } => {
+                for arm in arms { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, arm, next) }
+            }
+            .Recur { args } => {
+                for a in args { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, a, next) }
+            }
+            .Defer { action, body } | .Errdefer { action, body } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, action, next)
+                cur = body
+                continue
+            }
+            .WithTimeout { duration, body } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, duration, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+            }
+            .Let { name, ty, value, body } => {
+                if ty is .Some(t) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+                if nav_let_binder_span(ctx.raw.view_of(), expr.span, name) is .Some(sp) {
+                    nav_surf_bind_local(mut ctx, mut sink, name, sp, .Var)
+                }
+                cur = body
+                continue
+            }
+            .LetPat { pat, ty, value, otherwise, body } => {
+                if ty is .Some(t) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+                if otherwise is .Some(o) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, o, next) }
+                let scope = nav_surf_push_pat_scope(mut ctx, .Some(nav_span_from_text(expr.span)))
+                nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, pat, .Test, true, .Full, next)
+                nav_surf_pop_pat_scope(mut ctx, move scope)
+                cur = body
+                continue
+            }
+            .Block { stmts, tail } => {
+                for st in stmts { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, st, next) }
+                if tail is .Some(t) {
+                    cur = t
+                    continue
+                }
+            }
+            .If { cond, then_branch, else_branch } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, cond, next)
+                let mark = ctx.locals.len()
+                nav_surf_bind_cond_true(mut ctx, mut sink, surf, item_ns, cond, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, then_branch, next)
+                nav_surf_truncate_locals(mut ctx, mark)
+                if else_branch is .Some(eb) {
+                    nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, eb, next)
+                }
+            }
+            .While { cond, body } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, cond, next)
+                let mark = ctx.locals.len()
+                nav_surf_bind_cond_true(mut ctx, mut sink, surf, item_ns, cond, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+                nav_surf_truncate_locals(mut ctx, mark)
+            }
+            .Match { scrutinee, arms } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, scrutinee, next)
+                nav_surf_walk_arms(
+                    mut ctx, mut sink, surf, item_ns, arms, .Some(nav_span_from_text(expr.span)), next,
+                )
+            }
+            .Try { body, arms, .. } => {
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+                let anchor: Option<NavSpan> = if sink.wants_try_pat_anchor() {
+                    .Some(nav_span_from_text(expr.span))
+                } else {
+                    .None
+                }
+                nav_surf_walk_arms(mut ctx, mut sink, surf, item_ns, arms, anchor, next)
+            }
+            .For { pat, ty, start, end, body, otherwise, .. } => {
+                if ty is .Some(t) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, start, next)
+                if end is .Some(e) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, e, next) }
+                if otherwise is .Some(o) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, o, next) }
+                let mark = ctx.locals.len()
+                nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, pat, .Binder, true, .Full, next)
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+                nav_surf_truncate_locals(mut ctx, mark)
+            }
+            .Comprehension { item, pat, ty, source, end, filter, .. } => {
+                if ty is .Some(t) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, source, next)
+                if end is .Some(e) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, e, next) }
+                let mark = ctx.locals.len()
+                nav_surf_walk_pat(mut ctx, mut sink, surf, item_ns, pat, .Binder, true, .Full, next)
+                if filter is .Some(f) {
+                    nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, f, next)
+                    nav_surf_bind_cond_true(mut ctx, mut sink, surf, item_ns, f, next)
+                }
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, item, next)
+                nav_surf_truncate_locals(mut ctx, mark)
+            }
+            .TailLoop { init, body } => {
+                let search_lo = expr.span.lo.to_u64()
+                let bound_inits: Vec<(str, NavSpan)> = []
+                for entry in init {
+                    let hi_bound: u64 = match entry.ty {
+                        .Some(t) => {
+                            nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next)
+                            let ti = blood.Ordinal.index(t)
+                            if ti < surf.types.len() { surf.types[ti].span.lo.to_u64() } else { search_lo }
+                        }
+                        .None => {
+                            let vi = blood.Ordinal.index(entry.value)
+                            if vi < surf.exprs.len() { surf.exprs[vi].span.lo.to_u64() } else { search_lo }
+                        }
+                    }
+                    if entry.name.len() > 0u64 && entry.name != "_" && hi_bound > search_lo && hi_bound <= ctx.raw.len() {
+                        if nav_find_last_ident(ctx.raw.view_of(), entry.name, search_lo, hi_bound) is .Some(sp) {
+                            bound_inits.push((entry.name.clone(), sp))
+                        }
+                    }
+                    nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, entry.value, next)
+                    let vi = blood.Ordinal.index(entry.value)
+                    if vi < surf.exprs.len() { search_lo = surf.exprs[vi].span.hi.to_u64() }
+                }
+                let mark = ctx.locals.len()
+                for bi in bound_inits {
+                    nav_surf_bind_local(mut ctx, mut sink, bi.0, bi.1, .Var)
+                }
+                nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+                nav_surf_truncate_locals(mut ctx, mark)
+            }
+        }
+        break
+    }
+    nav_surf_truncate_locals(mut ctx, chain_mark)
+}
+
+priv fn nav_surf_walk_params<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    params: Vec<blood.SurfaceParam>,
+    depth: u32,
+) {
+    for p in params {
+        nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, p.ty, depth)
+        if p.default is .Some(def_e) {
+            nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, def_e, depth)
+        }
+    }
+}
+
+priv fn nav_surf_bind_params<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    params: Vec<blood.SurfaceParam>,
+) {
+    for pi in 0u64..params.len() {
+        let p = params[pi]
+        if nav_param_name_span(ctx.raw.view_of(), p.span, p.name) is .Some(sp) {
+            let pk = sink.param_kind(surf, pi, p.ty)
+            nav_surf_bind_local(mut ctx, mut sink, p.name, sp, pk)
+        }
+    }
+}
+
+priv fn nav_surf_walk_impl_header<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    item_ns: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    trait_ty: blood.SurfaceTyId,
+    for_ty: blood.SurfaceTyId,
+    depth: u32,
+) {
+    nav_surf_push_generics(mut ctx, generics)
+    sink.enter_impl_header(ctx, surf, item_ns, for_ty)
+    nav_surf_walk_generic_bounds(mut ctx, mut sink, surf, item_ns, generics, depth)
+    nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, trait_ty, depth)
+    sink.before_impl_for_ty()
+    nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, for_ty, depth)
+    sink.after_impl_for_ty()
+}
+
+/// Walks one `SurfaceItem` (top-level or member) with lexical/generic scoping and dispatches
+/// resolved events to `sink`.
+priv fn nav_surf_walk_item<S: NavSurfaceSink>(
+    mut ctx: NavSurfCtx,
+    mut sink: S,
+    surf: blood.Surface,
+    parent_ns: str,
+    item: blood.SurfaceItem,
+    is_member: bool,
+    depth: u32,
+) {
+    if depth >= NAV_SURF_MAX_DEPTH { return }
+    let item_ns = if item.ns.len() > 0u64 { item.ns } else { parent_ns }
+    let next = depth + 1u32
+    let tp_mark = ctx.type_params.len()
+    sink.enter_item(surf, item_ns, item, is_member)
+    nav_surf_walk_generics(mut ctx, mut sink, surf, item_ns, item.generics, next)
+    match item.kind {
+        .Fn { generics, params, ret, needs_row, fails_row, body } => {
+            nav_surf_walk_generics(mut ctx, mut sink, surf, item_ns, generics, next)
+            nav_surf_walk_params(mut ctx, mut sink, surf, item_ns, params, next)
+            if ret is .Some(r) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, r, next) }
+            if needs_row is .Some(ns) {
+                for nt in ns { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, nt, next) }
+            }
+            nav_surf_walk_fails_row(mut ctx, mut sink, surf, item_ns, fails_row, next)
+            let loc_mark = ctx.locals.len()
+            nav_surf_bind_params(mut ctx, mut sink, surf, params)
+            for c in item.contracts { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, c.cond, next) }
+            nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+            nav_surf_truncate_locals(mut ctx, loc_mark)
+        }
+        .Sig { generics, params, ret, needs_row, fails_row } => {
+            nav_surf_walk_generics(mut ctx, mut sink, surf, item_ns, generics, next)
+            nav_surf_walk_params(mut ctx, mut sink, surf, item_ns, params, next)
+            if ret is .Some(r) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, r, next) }
+            if needs_row is .Some(ns) {
+                for nt in ns { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, nt, next) }
+            }
+            nav_surf_walk_fails_row(mut ctx, mut sink, surf, item_ns, fails_row, next)
+            let loc_mark = ctx.locals.len()
+            nav_surf_bind_params(mut ctx, mut sink, surf, params)
+            for c in item.contracts { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, c.cond, next) }
+            nav_surf_truncate_locals(mut ctx, loc_mark)
+        }
+        .Struct { fields } => {
+            for f in fields {
+                nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, f.ty, next)
+                if f.default is .Some(de) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, de, next) }
+            }
+        }
+        .Enum { variants } => {
+            for v in variants {
+                for f in v.fields {
+                    nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, f.ty, next)
+                    if f.default is .Some(de) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, de, next) }
+                }
+            }
+        }
+        .Const { ty, value } => {
+            nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, ty, next)
+            nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+        }
+        .Test { params, body, guard, .. } => {
+            nav_surf_walk_params(mut ctx, mut sink, surf, item_ns, params, next)
+            let loc_mark = ctx.locals.len()
+            nav_surf_bind_params(mut ctx, mut sink, surf, params)
+            if guard is .Some(g) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, g, next) }
+            nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, body, next)
+            nav_surf_truncate_locals(mut ctx, loc_mark)
+        }
+        .Trait { generics, members } => {
+            nav_surf_walk_generics(mut ctx, mut sink, surf, item_ns, generics, next)
+            for mid in members {
+                let mi = blood.Ordinal.index(mid)
+                if mi < surf.members.len() {
+                    nav_surf_walk_item(mut ctx, mut sink, surf, item_ns, surf.members[mi], true, next)
+                }
+            }
+        }
+        .Service { members, default_layer, .. } => {
+            if default_layer is .Some(dl) { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, dl, next) }
+            for mid in members {
+                let mi = blood.Ordinal.index(mid)
+                if mi < surf.members.len() {
+                    nav_surf_walk_item(mut ctx, mut sink, surf, item_ns, surf.members[mi], true, next)
+                }
+            }
+        }
+        .Layer { params, services, needs_row, fails_row, members, .. } => {
+            nav_surf_walk_params(mut ctx, mut sink, surf, item_ns, params, next)
+            for sv in services { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, sv, next) }
+            if needs_row is .Some(ns) {
+                for nt in ns { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, nt, next) }
+            }
+            nav_surf_walk_fails_row(mut ctx, mut sink, surf, item_ns, fails_row, next)
+            let loc_mark = ctx.locals.len()
+            nav_surf_bind_params(mut ctx, mut sink, surf, params)
+            let op_members: Vec<blood.SurfaceMemberId> = []
+            for mid in members {
+                let mi = blood.Ordinal.index(mid)
+                if mi >= surf.members.len() { continue }
+                let mem = surf.members[mi]
+                match mem.kind {
+                    .LayerLet { ty, value } => {
+                        nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, ty, next)
+                        nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+                        nav_surf_bind_local(mut ctx, mut sink, mem.name, nav_span_from_text(mem.name_span), .Var)
+                    }
+                    .Cleanup { action, .. } => nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, action, next)
+                    _ => op_members.push(mid)
+                }
+            }
+            for mid in op_members {
+                nav_surf_walk_item(mut ctx, mut sink, surf, item_ns, surf.members[blood.Ordinal.index(mid)], true, next)
+            }
+            nav_surf_truncate_locals(mut ctx, loc_mark)
+        }
+        .LayerLet { ty, value } => {
+            nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, ty, next)
+            nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, value, next)
+        }
+        .Bundle { items } => {
+            for t in items { nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, t, next) }
+        }
+        .Impl { generics, trait_ty, for_ty, members } => {
+            nav_surf_walk_impl_header(mut ctx, mut sink, surf, item_ns, generics, trait_ty, for_ty, next)
+            for mid in members {
+                let mi = blood.Ordinal.index(mid)
+                if mi < surf.members.len() {
+                    nav_surf_walk_item(mut ctx, mut sink, surf, item_ns, surf.members[mi], true, next)
+                }
+            }
+            sink.leave_impl_header()
+        }
+        .DerivedImpl { generics, trait_ty, for_ty } => {
+            nav_surf_walk_impl_header(mut ctx, mut sink, surf, item_ns, generics, trait_ty, for_ty, next)
+            sink.leave_impl_header()
+        }
+        .Alias { ty, rule } => {
+            nav_surf_walk_ty(mut ctx, mut sink, surf, item_ns, ty, next)
+            if rule is .Some(r) { nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, r, next) }
+        }
+        .Cleanup { action, .. } => nav_surf_walk_expr(mut ctx, mut sink, surf, item_ns, action, next)
+    }
+    sink.leave_item()
+    nav_surf_truncate_tps(mut ctx, tp_mark)
+}

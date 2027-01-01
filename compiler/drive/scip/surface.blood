@@ -1,0 +1,535 @@
+/// Single-pass `blood.Surface` member-declaration emitter and `NavSurfaceSink` adapter for
+/// `blood scip`.
+///
+/// Reuses the shared neutral lexical/pattern walker in `compiler/drive/nav/surface.blood`
+/// (`nav_surf_walk_item`) and owns only SCIP-specific member declarations, docs, `Self` /
+/// type-parameter / receiver-param recording, and namespace header occurrences.
+namespace blood.drive
+
+/// Collected syntax-level facts from one pass over a file's `blood.Surface`.
+priv struct ScipSurfaceFacts {
+    priv test_spans: Vec<NavSpan> = []
+    priv enclosing_scopes: Vec<(NavSpan, str)> = []
+    priv local_defs: Vec<NavLocalDef> = []
+    priv local_uses: Vec<(NavSpan, NavSpan)> = []
+    priv type_param_defs: Map<NavSpan, str> = Map.new()
+    priv type_param_refs: Vec<(NavSpan, NavSpan)> = []
+    priv self_type_refs: Vec<(NavSpan, u64)> = []
+    priv pat_fields: Vec<NavPatFieldRef> = []
+    priv implicit_pats: Vec<NavImplicitPat> = []
+    priv write_spans: Set<NavSpan> = Set.new()
+}
+
+priv fn scip_slice_text(text: str, sp: NavSpan) -> str {
+    let n = text.len()
+    if sp.lo >= sp.hi || sp.hi > n { return "" }
+    if !std.text.is_char_boundary(text, sp.lo) || !std.text.is_char_boundary(text, sp.hi) { return "" }
+    text[sp.lo..sp.hi].clone()
+}
+
+priv fn scip_plain_sig_doc(text: str, span: blood.TextSpan) -> Option<blood.scip.Signature> {
+    let trimmed = scip_slice_text(text, nav_span_from_text(span)).trim().clone()
+    if trimmed.len() == 0u64 { .None }
+    else { .Some(blood.scip.Signature { language: blood.scip.SCIP_LANGUAGE, text: trimmed }) }
+}
+
+priv fn scip_member_item_sig_doc(surf: blood.Surface, text: str, m: blood.SurfaceItem) -> Option<blood.scip.Signature> {
+    let lo = m.span.lo.to_u64()
+    let hi: u64 = match m.kind {
+        .Fn { body, .. } => {
+            let bi = blood.Ordinal.index(body)
+            if bi < surf.exprs.len() {
+                let blo = surf.exprs[bi].span.lo.to_u64()
+                if blo > lo && blo <= m.span.hi.to_u64() { blo } else { m.span.hi.to_u64() }
+            } else { m.span.hi.to_u64() }
+        }
+        _ => m.span.hi.to_u64()
+    }
+    let trimmed = scip_slice_text(text, NavSpan { lo, hi }).trim().clone()
+    if trimmed.len() == 0u64 { .None }
+    else { .Some(blood.scip.Signature { language: blood.scip.SCIP_LANGUAGE, text: trimmed }) }
+}
+
+priv fn scip_member_docs_vec(member_docs: Map<str, str>, name: str) -> Vec<str> {
+    if member_docs.get_view_str(name) is .Some(d) {
+        let trimmed = d.trim()
+        if trimmed.len() > 0u64 { return [trimmed.clone()] }
+    }
+    []
+}
+
+priv fn scip_emit_type_param_defs(
+    generics: Vec<blood.SurfaceGeneric>,
+    owner_sym: str,
+    base_role: i32,
+    raw: [u8],
+    mut occs: Vec<ScipPendingOcc>,
+    mut syms: Vec<blood.scip.SymbolInformation>,
+    mut facts: ScipSurfaceFacts,
+) {
+    for g in generics {
+        if g.name.len() == 0u64 { continue }
+        let gsp = nav_decl_ident_span(raw, g.span, g.name) ?? nav_span_from_text(g.span)
+        let gsym = scip_type_param_symbol(owner_sym, g.name)
+        facts.type_param_defs.insert(gsp, gsym.clone())
+        scip_push_span_occ(
+            mut occs, SCIP_PRIO_TYPED_CORE, gsp.lo, gsp.hi, gsym.clone(), base_role, .IdentifierType,
+        )
+        syms.push(blood.scip.SymbolInformation {
+            symbol: gsym,
+            kind: .TypeParameter,
+            display_name: g.name.clone(),
+        })
+    }
+}
+
+priv fn scip_mark_place_writes(surf: blood.Surface, id: blood.SurfaceExprId, mut writes: Set<NavSpan>) {
+    let cur = blood.Ordinal.index(id)
+    for _ in 0u64..32u64 {
+        if cur >= surf.exprs.len() { return }
+        let e = surf.exprs[cur]
+        match e.kind {
+            .Path { .. } => {
+                let _ = writes.insert(nav_span_from_text(e.span))
+                return
+            }
+            .Field { base, .. } => {
+                let _ = writes.insert(nav_span_from_text(e.span))
+                cur = blood.Ordinal.index(base)
+            }
+            .Index { base, .. } => {
+                cur = blood.Ordinal.index(base)
+            }
+            _ => return
+        }
+    }
+}
+
+priv fn scip_ty_matches_self_param(surf: blood.Surface, tid: blood.SurfaceTyId, match_name: Option<str>) -> bool {
+    let cur = blood.Ordinal.index(tid)
+    for _ in 0u64..8u64 {
+        if cur >= surf.types.len() { return false }
+        match surf.types[cur].kind {
+            .View { elem } => { cur = blood.Ordinal.index(elem) }
+            .Path { name, .. } => {
+                if name == "Self" { return true }
+                if match_name is .Some(want) && name == want { return true }
+                return false
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+/// `NavSurfaceSink` implementation collecting SCIP syntax-level facts in one pass.
+priv struct ScipNavSink {
+    priv self_target: Option<u64> = .None
+    priv saved_impl_self: Option<u64> = .None
+    priv self_param_match_type: Option<str> = .None
+    priv first_param_is_self: bool = false
+    priv facts: ScipSurfaceFacts = ScipSurfaceFacts {}
+}
+
+impl NavSurfaceSink for ScipNavSink {
+    fn on_type_path(mut s: Self, ctx: NavSurfCtx, item_ns: str, name: str, span: blood.TextSpan, tp_def: Option<NavSpan>) {
+        let raw_v = ctx.raw.view_of()
+        if name == "Self" {
+            if s.self_target is .Some(target_di) {
+                let lo = nav_skip_ws_comments(raw_v, span.lo.to_u64(), span.hi.to_u64())
+                if nav_read_ident_span(raw_v, lo, span.hi.to_u64()) is .Some(use_sp) {
+                    s.facts.self_type_refs.push((use_sp, target_di))
+                }
+            }
+        } else if tp_def is .Some(def_sp) {
+            let lo = nav_skip_ws_comments(raw_v, span.lo.to_u64(), span.hi.to_u64())
+            if nav_read_ident_span(raw_v, lo, span.hi.to_u64()) is .Some(use_sp) {
+                s.facts.type_param_refs.push((use_sp, def_sp))
+            }
+        }
+    }
+
+    fn on_pat_path(mut s: Self, ctx: NavSurfCtx, item_ns: str, name: str, span: blood.TextSpan) {}
+
+    fn on_pat_field(mut s: Self, pat_span: NavSpan, field: str, field_span: NavSpan) {
+        s.facts.pat_fields.push(NavPatFieldRef { pat_span, field: field.clone(), field_span })
+    }
+
+    fn on_implicit_pat(mut s: Self, move pat: NavImplicitPat) {
+        s.facts.implicit_pats.push(move pat)
+    }
+
+    fn on_local_def(mut s: Self, def: NavLocalDef) {
+        s.facts.local_defs.push(def)
+    }
+
+    fn on_local_use(mut s: Self, use_span: NavSpan, def_span: NavSpan) {
+        s.facts.local_uses.push((use_span, def_span))
+    }
+
+    fn on_provide_service(mut s: Self, ctx: NavSurfCtx, item_ns: str, name: str, span: blood.TextSpan) {}
+
+    fn on_write_place(mut s: Self, surf: blood.Surface, expr: blood.SurfaceExprId) {
+        scip_mark_place_writes(surf, expr, mut s.facts.write_spans)
+    }
+
+    fn param_kind(s: Self, surf: blood.Surface, index: u64, ty: blood.SurfaceTyId) -> NavLocalKind {
+        if index != 0u64 { return .Param }
+        if s.first_param_is_self { return .SelfParam }
+        if s.self_target is .Some(_) && scip_ty_matches_self_param(surf, ty, s.self_param_match_type) {
+            return .SelfParam
+        }
+        .Param
+    }
+
+    fn enter_item(mut s: Self, surf: blood.Surface, item_ns: str, item: blood.SurfaceItem, is_member: bool) {}
+
+    fn leave_item(mut s: Self) {}
+
+    fn enter_impl_header(mut s: Self, ctx: NavSurfCtx, surf: blood.Surface, item_ns: str, for_ty: blood.SurfaceTyId) {
+        s.saved_impl_self = s.self_target
+        let for_idx = blood.Ordinal.index(for_ty)
+        if for_idx < surf.types.len() && surf.types[for_idx].kind is .Path { name, .. } {
+            s.self_param_match_type = .Some(name.clone())
+        }
+    }
+
+    fn before_impl_for_ty(mut s: Self) {
+        s.self_target = .None
+    }
+
+    fn after_impl_for_ty(mut s: Self) {
+        s.self_target = s.saved_impl_self
+    }
+
+    fn leave_impl_header(mut s: Self) {
+        s.self_param_match_type = .None
+        s.saved_impl_self = .None
+    }
+
+    fn wants_try_pat_anchor(s: Self) -> bool { true }
+
+    fn wants_pat_fields(s: Self) -> bool { true }
+}
+
+priv fn scip_layer_target_services(ix: ScipWorkspaceIndex, read: K2Read, owner: ScipDefEntry) -> Vec<(str, Option<Vec<str>>)> {
+    let out: Vec<(str, Option<Vec<str>>)> = []
+    let d = read.defs[owner.row]
+    if d.loaded && d.def.kind is .Layer { targets, .. } {
+        for t in targets {
+            let .Some(sid) = k2_slot_id(d, t) else { continue }
+            let .Some(svc_i) = ix.id_to_def.get_cloned(sid) else { continue }
+            let svc_def = read.defs[ix.defs[svc_i].row]
+            let ops_opt: Option<Vec<str>> = if svc_def.loaded && svc_def.def.kind is .Service { ops, .. } {
+                .Some([op.name.clone() for op in ops])
+            } else {
+                .None
+            }
+            out.push((ix.defs[svc_i].scip_symbol.clone(), move ops_opt))
+        }
+    }
+    out
+}
+
+priv fn scip_layer_op_rels(svc_targets: [(str, Option<Vec<str>>)], op_name: str) -> Vec<blood.scip.Relationship> {
+    let rels: Vec<blood.scip.Relationship> = []
+    for st in svc_targets {
+        let matches = match st.1 {
+            .Some(ops) => ops.contains(op_name)
+            .None => true
+        }
+        if matches {
+            rels.push(blood.scip.Relationship {
+                symbol: scip_op_symbol(st.0, op_name),
+                is_reference: true,
+                is_implementation: true,
+            })
+        }
+    }
+    rels
+}
+
+priv fn scip_emit_namespace_header_occs(
+    coord: blood.scip.PackageCoord,
+    ns_span: blood.TextSpan,
+    text: str,
+    raw: [u8],
+    mut occs: Vec<ScipPendingOcc>,
+) {
+    let limit = if ns_span.hi.to_u64() <= raw.len { ns_span.hi.to_u64() } else { raw.len }
+    let p = nav_skip_ws_comments(raw, ns_span.lo.to_u64(), limit)
+    let .Some(kw) = nav_read_ident_span(raw, p, limit) else { return }
+    if !nav_ident_matches(raw, kw, "namespace") { return }
+    let path_lo = nav_skip_ws_comments(raw, kw.hi, limit)
+    if path_lo >= limit { return }
+    let segs = scip_scan_path_segs(raw, blood.TextSpan { lo: path_lo.to_u32(), hi: limit.to_u32() }, 0u64)
+    let descs: Vec<blood.scip.Descriptor> = []
+    for seg in segs {
+        let seg_name = scip_slice_text(text, seg)
+        if seg_name.len() == 0u64 { break }
+        descs.push(.Namespace { name: seg_name })
+        let sym = blood.scip.format_symbol(coord, descs.view_of())
+        if sym.len() > 0u64 {
+            scip_push_span_occ(
+                mut occs, SCIP_PRIO_RESOLVE, seg.lo, seg.hi, move sym, blood.scip.ROLE_READ_ACCESS, .IdentifierNamespace,
+            )
+        }
+    }
+}
+
+/// Emits one member operation definition (`Trait`, `Service`, `Layer`, or `Impl`) along with its
+/// type parameters, enclosing scope, signature, docs, and relationships.
+priv fn scip_emit_member_op(
+    surf: blood.Surface,
+    m: blood.SurfaceItem,
+    op_sym: str,
+    move rels: Vec<blood.scip.Relationship>,
+    kind: blood.scip.SymbolKind,
+    base_role: i32,
+    member_docs: Map<str, str>,
+    text: str,
+    raw: [u8],
+    mut occs: Vec<ScipPendingOcc>,
+    mut syms: Vec<blood.scip.SymbolInformation>,
+    mut facts: ScipSurfaceFacts,
+) {
+    let msp = nav_span_from_text(m.name_span)
+    let m_enc = nav_span_from_text(m.span)
+    facts.enclosing_scopes.push((m_enc, op_sym.clone()))
+    if m.kind is .Fn { generics: mg, .. } | .Sig { generics: mg, .. } {
+        scip_emit_type_param_defs(mg, op_sym, base_role, raw, mut occs, mut syms, mut facts)
+    }
+    scip_push_span_occ_enc(
+        mut occs, SCIP_PRIO_TYPED_CORE, msp.lo, msp.hi, m_enc.lo, m_enc.hi,
+        op_sym.clone(), base_role, .IdentifierFunctionDefinition,
+    )
+    syms.push(blood.scip.SymbolInformation {
+        symbol: op_sym.clone(),
+        documentation: scip_member_docs_vec(member_docs, m.name),
+        relationships: move rels,
+        kind,
+        display_name: m.name.clone(),
+        signature_documentation: scip_member_item_sig_doc(surf, text, m),
+    })
+}
+
+/// Emits member declarations & docs for `it` paired 1-to-1 with `owner_di`, and walks lexical
+/// locals/type-params/patterns in one pass over `surf` via `nav_surf_walk_item`.
+priv fn scip_walk_surface(
+    ix: ScipWorkspaceIndex,
+    read: K2Read,
+    surf: blood.Surface,
+    rel_pkg: str,
+    trust: Option<blood.PackageTrust>,
+    text: str,
+    move raw_buf: Vec<u8>,
+    item_to_def: [Option<u64>],
+    mut occs: Vec<ScipPendingOcc>,
+    mut syms: Vec<blood.scip.SymbolInformation>,
+) -> (ScipSurfaceFacts, Vec<u8>) {
+    let lex_ctx = NavSurfCtx { raw: move raw_buf }
+    let sink = ScipNavSink {}
+
+    if rel_pkg.len() > 0u64 {
+        let pkg_trust = trust ?? blood.PackageTrust.User
+        let coord = scip_pkg_coord(rel_pkg, pkg_trust, read.pkg_versions)
+        if surf.ns_span is .Some(nsp) {
+            scip_emit_namespace_header_occs(coord, nsp, text, lex_ctx.raw.view_of(), mut occs)
+        }
+        for sc in surf.scopes {
+            scip_emit_namespace_header_occs(coord, sc.span, text, lex_ctx.raw.view_of(), mut occs)
+        }
+    }
+
+    for i in 0u64..surf.items.len() {
+        let it = surf.items[i]
+        let item_span = nav_span_from_text(it.span)
+        if it.kind is .Test { .. } { sink.facts.test_spans.push(item_span) }
+        sink.self_target = .None
+        sink.self_param_match_type = .None
+        sink.first_param_is_self = false
+
+        if i < item_to_def.len {
+            if item_to_def[i] is .Some(di) {
+                let owner = ix.defs[di]
+                sink.first_param_is_self = owner.has_self_receiver
+                sink.self_target = match it.kind {
+                    .Struct { .. } | .Enum { .. } | .Trait { .. } => .Some(di)
+                    .Impl { .. } => match k2_impl_target_id(read.defs[owner.row]) {
+                        .Some(tid) => ix.id_to_def.get_cloned(tid)
+                        .None => .None
+                    }
+                    _ => owner.owner_def
+                }
+                let owner_sym = owner.scip_symbol
+                let base_role = blood.scip.ROLE_DEFINITION | (if owner.is_test { blood.scip.ROLE_TEST } else { 0i32 })
+                let member_docs = blood.item_member_docs_in(surf, .Some(text), it)
+                let raw_v = lex_ctx.raw.view_of()
+
+                scip_emit_type_param_defs(
+                    it.generics, owner_sym, base_role, raw_v,
+                    mut occs, mut syms, mut sink.facts,
+                )
+
+                match it.kind {
+                    .Fn { generics, .. } | .Sig { generics, .. } => {
+                        scip_emit_type_param_defs(
+                            generics, owner_sym, base_role, raw_v,
+                            mut occs, mut syms, mut sink.facts,
+                        )
+                    }
+                    .Struct { fields } => {
+                        for f in fields {
+                            let fsp = nav_decl_ident_span(raw_v, f.span, f.name) ?? nav_span_from_text(f.span)
+                            let fsym = scip_field_symbol(owner_sym, f.name)
+                            let enc = nav_span_from_text(f.span)
+                            scip_push_span_occ_enc(
+                                mut occs, SCIP_PRIO_TYPED_CORE, fsp.lo, fsp.hi, enc.lo, enc.hi,
+                                fsym.clone(), base_role, .Identifier,
+                            )
+                            syms.push(blood.scip.SymbolInformation {
+                                symbol: fsym,
+                                documentation: scip_member_docs_vec(member_docs, f.name),
+                                kind: .Field,
+                                display_name: f.name.clone(),
+                                signature_documentation: scip_plain_sig_doc(text, f.span),
+                            })
+                        }
+                    }
+                    .Enum { variants } => {
+                        for v in variants {
+                            let vsp = nav_decl_ident_span(raw_v, v.span, v.name) ?? nav_span_from_text(v.span)
+                            let vsym = scip_variant_symbol(owner_sym, v.name)
+                            let venc = nav_span_from_text(v.span)
+                            scip_push_span_occ_enc(
+                                mut occs, SCIP_PRIO_TYPED_CORE, vsp.lo, vsp.hi, venc.lo, venc.hi,
+                                vsym.clone(), base_role, .IdentifierType,
+                            )
+                            syms.push(blood.scip.SymbolInformation {
+                                symbol: vsym,
+                                documentation: scip_member_docs_vec(member_docs, v.name),
+                                kind: .EnumMember,
+                                display_name: v.name.clone(),
+                                signature_documentation: scip_plain_sig_doc(text, v.span),
+                            })
+                            for f in v.fields {
+                                if f.name.len() == 0u64 || f.vis_span is .None { continue }
+                                let fsp = nav_decl_ident_span(raw_v, f.span, f.name) ?? nav_span_from_text(f.span)
+                                let fsym = scip_variant_field_symbol(owner_sym, v.name, f.name)
+                                scip_push_span_occ(
+                                    mut occs, SCIP_PRIO_TYPED_CORE, fsp.lo, fsp.hi, fsym.clone(), base_role, .Identifier,
+                                )
+                                syms.push(blood.scip.SymbolInformation {
+                                    symbol: fsym,
+                                    kind: .Field,
+                                    display_name: f.name.clone(),
+                                    signature_documentation: scip_plain_sig_doc(text, f.span),
+                                })
+                            }
+                        }
+                    }
+                    .Trait { generics, members } => {
+                        scip_emit_type_param_defs(
+                            generics, owner_sym, base_role, raw_v,
+                            mut occs, mut syms, mut sink.facts,
+                        )
+                        for mid in members {
+                            let mi = blood.Ordinal.index(mid)
+                            if mi >= surf.members.len() { continue }
+                            let m = surf.members[mi]
+                            if m.name.len() == 0u64 { continue }
+                            scip_emit_member_op(
+                                surf, m, scip_op_symbol(owner_sym, m.name), move [], .TraitMethod,
+                                base_role, member_docs, text, raw_v, mut occs, mut syms, mut sink.facts,
+                            )
+                        }
+                    }
+                    .Service { members, .. } => {
+                        for mid in members {
+                            let mi = blood.Ordinal.index(mid)
+                            if mi >= surf.members.len() { continue }
+                            let m = surf.members[mi]
+                            if m.name.len() == 0u64 { continue }
+                            scip_emit_member_op(
+                                surf, m, scip_op_symbol(owner_sym, m.name), move [], .MethodSpecification,
+                                base_role, member_docs, text, raw_v, mut occs, mut syms, mut sink.facts,
+                            )
+                        }
+                    }
+                    .Layer { members, .. } => {
+                        let svc_targets = scip_layer_target_services(ix, read, owner)
+                        for mid in members {
+                            let mi = blood.Ordinal.index(mid)
+                            if mi >= surf.members.len() { continue }
+                            let m = surf.members[mi]
+                            if m.name.len() == 0u64 || !(m.kind is .Fn { .. } | .Sig { .. }) { continue }
+                            let rels = scip_layer_op_rels(svc_targets.view_of(), m.name)
+                            scip_emit_member_op(
+                                surf, m, scip_op_symbol(owner_sym, m.name), move rels, .Method,
+                                base_role, member_docs, text, raw_v, mut occs, mut syms, mut sink.facts,
+                            )
+                        }
+                    }
+                    .Impl { generics, members, .. } => {
+                        scip_emit_type_param_defs(
+                            generics, owner_sym, base_role, raw_v,
+                            mut occs, mut syms, mut sink.facts,
+                        )
+                        let d = read.defs[owner.row]
+                        let trait_entry: Option<(str, str)> = match scip_impl_trait_id(d) {
+                            .Some(tid) => match ix.id_to_def.get_cloned(tid) {
+                                .Some(tr_i) => {
+                                    let disamb = scip_impl_trait_disambiguator(d, read) ?? ix.defs[tr_i].display.clone()
+                                    .Some((ix.defs[tr_i].scip_symbol.clone(), disamb))
+                                }
+                                .None => .None
+                            }
+                            .None => .None
+                        }
+                        let same_pkg_type_sym: Option<str> = match k2_impl_target_id(d) {
+                            .Some(sid) => match ix.id_to_def.get_cloned(sid) {
+                                .Some(ty_i) if read.defs[ix.defs[ty_i].row].name.pkg == d.name.pkg =>
+                                    .Some(ix.defs[ty_i].scip_symbol.clone())
+                                _ => .None
+                            }
+                            .None => .None
+                        }
+                        for mid in members {
+                            let mi = blood.Ordinal.index(mid)
+                            if mi >= surf.members.len() { continue }
+                            let m = surf.members[mi]
+                            if m.name.len() == 0u64 || !(m.kind is .Fn { .. } | .Sig { .. }) { continue }
+                            let (op_sym, rels): (str, Vec<blood.scip.Relationship>) = match (trait_entry, same_pkg_type_sym) {
+                                (.Some((tr_sym, tr_disamb)), .Some(ty_sym)) => (
+                                    scip_impl_op_symbol(ty_sym, m.name, tr_disamb),
+                                    [blood.scip.Relationship {
+                                        symbol: scip_op_symbol(tr_sym, m.name),
+                                        is_reference: true,
+                                        is_implementation: true,
+                                    }],
+                                )
+                                (.Some((tr_sym, _)), .None) => (
+                                    scip_op_symbol(owner_sym, m.name),
+                                    [blood.scip.Relationship {
+                                        symbol: scip_op_symbol(tr_sym, m.name),
+                                        is_reference: true,
+                                        is_implementation: true,
+                                    }],
+                                )
+                                (.None, _) => (scip_op_symbol(owner_sym, m.name), [])
+                            }
+                            scip_emit_member_op(
+                                surf, m, op_sym, move rels, .Method,
+                                base_role, member_docs, text, raw_v, mut occs, mut syms, mut sink.facts,
+                            )
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        nav_surf_walk_item(mut lex_ctx, mut sink, surf, surf.ns, it, false, 0u32)
+    }
+
+    (move sink.facts, move lex_ctx.raw)
+}

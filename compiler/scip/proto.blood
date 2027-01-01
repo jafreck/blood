@@ -1,0 +1,281 @@
+/// Pure sans-I/O SCIP protocol types, constants, range helpers, and deterministic sorters.
+///
+/// Covers the exact subset of `compiler/scip/scip.proto` emitted by `blood scip` using
+/// `typed_range` / `typed_enclosing_range` exclusively.
+namespace blood.scip
+
+/// Default SCIP scheme emitted for Blood symbols.
+pub const SCIP_SCHEME: str = "scip-blood"
+
+/// Default SCIP package manager name emitted for Blood packages.
+pub const SCIP_MANAGER: str = "blood"
+
+/// Default `Document.language` and `Signature.language` identifier for Blood.
+pub const SCIP_LANGUAGE: str = "Blood"
+
+/// `SymbolRole` bitflags from `scip.proto`.
+pub const ROLE_DEFINITION: i32 = 1i32
+pub const ROLE_WRITE_ACCESS: i32 = 4i32
+pub const ROLE_READ_ACCESS: i32 = 8i32
+pub const ROLE_TEST: i32 = 32i32
+
+/// `scip.TextEncoding` wire values emitted by `blood scip`.
+@derive(Copy, Eq, Show)
+pub enum TextEncoding {
+    Unspecified
+    Utf8
+}
+
+priv fn text_encoding_to_i32(v: TextEncoding) -> i32 {
+    match v {
+        .Unspecified => 0i32
+        .Utf8 => 1i32
+    }
+}
+
+/// `scip.PositionEncoding` wire values emitted by `blood scip`.
+@derive(Copy, Eq, Show)
+pub enum PositionEncoding {
+    Unspecified
+    Utf8CodeUnitOffsetFromLineStart
+}
+
+priv fn position_encoding_to_i32(v: PositionEncoding) -> i32 {
+    match v {
+        .Unspecified => 0i32
+        .Utf8CodeUnitOffsetFromLineStart => 1i32
+    }
+}
+
+/// `scip.SymbolInformation.Kind` wire values emitted for Blood definitions.
+@derive(Copy, Eq, Show)
+pub enum SymbolKind {
+    Unspecified
+    Class
+    Constant
+    Enum
+    EnumMember
+    Field
+    Function
+    Interface
+    Method
+    Object
+    Parameter
+    SelfParameter
+    Struct
+    Trait
+    TypeAlias
+    TypeParameter
+    Variable
+    MethodSpecification
+    TraitMethod
+    StaticMethod
+}
+
+priv fn symbol_kind_to_i32(v: SymbolKind) -> i32 {
+    match v {
+        .Unspecified => 0i32
+        .Class => 7i32
+        .Constant => 8i32
+        .Enum => 11i32
+        .EnumMember => 12i32
+        .Field => 15i32
+        .Function => 17i32
+        .Interface => 21i32
+        .Method => 26i32
+        .Object => 33i32
+        .Parameter => 37i32
+        .SelfParameter => 44i32
+        .Struct => 49i32
+        .Trait => 53i32
+        .TypeAlias => 55i32
+        .TypeParameter => 58i32
+        .Variable => 61i32
+        .MethodSpecification => 67i32
+        .TraitMethod => 70i32
+        .StaticMethod => 80i32
+    }
+}
+
+/// `scip.SyntaxKind` wire values emitted for Blood occurrences.
+@derive(Copy, Eq, Show)
+pub enum SyntaxKind {
+    Unspecified
+    Keyword
+    Identifier
+    IdentifierConstant
+    IdentifierParameter
+    IdentifierLocal
+    IdentifierNamespace
+    IdentifierFunction
+    IdentifierFunctionDefinition
+    IdentifierType
+}
+
+priv fn syntax_kind_to_i32(v: SyntaxKind) -> i32 {
+    match v {
+        .Unspecified => 0i32
+        .Keyword => 4i32
+        .Identifier => 6i32
+        .IdentifierConstant => 9i32
+        .IdentifierParameter => 11i32
+        .IdentifierLocal => 12i32
+        .IdentifierNamespace => 14i32
+        .IdentifierFunction => 15i32
+        .IdentifierFunctionDefinition => 16i32
+        .IdentifierType => 19i32
+    }
+}
+
+/// Half-open 0-based `[start, end)` source range within a document.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start_line: i32 = 0i32
+    pub start_char: i32 = 0i32
+    pub end_line: i32 = 0i32
+    pub end_char: i32 = 0i32
+}
+
+/// Whether `r` starts and ends on the same line.
+pub fn Range.is_single_line(r: Range) -> bool {
+    r.start_line == r.end_line
+}
+
+/// Whether `outer` encloses `inner` (`outer.start <= inner.start` and `inner.end <= outer.end`).
+pub fn Range.encloses(outer: Range, inner: Range) -> bool {
+    let start_ok = outer.start_line < inner.start_line
+        || (outer.start_line == inner.start_line && outer.start_char <= inner.start_char)
+    let end_ok = inner.end_line < outer.end_line
+        || (inner.end_line == outer.end_line && inner.end_char <= outer.end_char)
+    start_ok && end_ok
+}
+
+/// `scip.ToolInfo`.
+@derive(Eq, Show)
+pub struct ToolInfo {
+    pub name: str = ""
+    pub version: str = ""
+    pub arguments: Vec<str> = []
+}
+
+/// `scip.Metadata`.
+@derive(Eq, Show)
+pub struct Metadata {
+    pub tool_info: Option<ToolInfo> = .None
+    pub project_root: str = ""
+    pub text_document_encoding: TextEncoding = .Utf8
+}
+
+/// `scip.Relationship`.
+@derive(Eq, Show)
+pub struct Relationship {
+    pub symbol: str = ""
+    pub is_reference: bool = false
+    pub is_implementation: bool = false
+    pub is_type_definition: bool = false
+}
+
+/// `scip.Signature`.
+@derive(Eq, Show)
+pub struct Signature {
+    pub language: str = ""
+    pub text: str = ""
+}
+
+/// `scip.SymbolInformation`.
+@derive(Eq, Show)
+pub struct SymbolInformation {
+    pub symbol: str = ""
+    pub documentation: Vec<str> = []
+    pub relationships: Vec<Relationship> = []
+    pub kind: SymbolKind = .Unspecified
+    pub display_name: str = ""
+    pub signature_documentation: Option<Signature> = .None
+    pub enclosing_symbol: str = ""
+}
+
+/// `scip.Occurrence` encoded strictly with modern `typed_range` and `typed_enclosing_range`.
+@derive(Eq, Show)
+pub struct Occurrence {
+    pub range: Range = Range {}
+    pub symbol: str = ""
+    pub symbol_roles: i32 = 0i32
+    pub syntax_kind: SyntaxKind = .Unspecified
+    pub enclosing_range: Option<Range> = .None
+}
+
+/// `scip.Document`.
+@derive(Eq, Show)
+pub struct Document {
+    pub language: str = ""
+    pub relative_path: str = ""
+    pub occurrences: Vec<Occurrence> = []
+    pub symbols: Vec<SymbolInformation> = []
+    pub text: str = ""
+    pub position_encoding: PositionEncoding = .Utf8CodeUnitOffsetFromLineStart
+}
+
+/// Total lexicographical order on `(start_line, start_char, end_line, end_char)`.
+pub fn compare_ranges(a: Range, b: Range) -> Ordering {
+    if a.start_line != b.start_line {
+        return if a.start_line < b.start_line { Ordering.Less } else { Ordering.Greater }
+    }
+    if a.start_char != b.start_char {
+        return if a.start_char < b.start_char { Ordering.Less } else { Ordering.Greater }
+    }
+    if a.end_line != b.end_line {
+        return if a.end_line < b.end_line { Ordering.Less } else { Ordering.Greater }
+    }
+    if a.end_char != b.end_char {
+        return if a.end_char < b.end_char { Ordering.Less } else { Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+/// Sorts `occs` deterministically by `(range, symbol, symbol_roles, syntax_kind)`.
+pub fn sort_occurrences(mut occs: Vec<Occurrence>) {
+    if occs.len() <= 1u64 { return }
+    occs.sort_by(|a: Occurrence, b: Occurrence| -> Ordering {
+        match compare_ranges(a.range, b.range) {
+            Ordering.Equal => match std.text.cmp(a.symbol, b.symbol) {
+                Ordering.Equal => if a.symbol_roles != b.symbol_roles {
+                    if a.symbol_roles < b.symbol_roles { Ordering.Less } else { Ordering.Greater }
+                } else {
+                    let ak = syntax_kind_to_i32(a.syntax_kind)
+                    let bk = syntax_kind_to_i32(b.syntax_kind)
+                    if ak < bk { Ordering.Less } else if ak > bk { Ordering.Greater } else { Ordering.Equal }
+                }
+                ord => ord
+            }
+            ord => ord
+        }
+    })
+}
+
+/// Sorts `syms` deterministically by `symbol`.
+pub fn sort_symbol_infos(mut syms: Vec<SymbolInformation>) {
+    if syms.len() <= 1u64 { return }
+    syms.sort_by(|a: SymbolInformation, b: SymbolInformation| -> Ordering {
+        std.text.cmp(a.symbol, b.symbol)
+    })
+}
+
+/// Sorts `rels` deterministically and merges exact duplicate symbols.
+pub fn sort_and_dedup_relationships(mut rels: Vec<Relationship>) {
+    if rels.len() <= 1u64 { return }
+    rels.sort_by(|a: Relationship, b: Relationship| -> Ordering {
+        std.text.cmp(a.symbol, b.symbol)
+    })
+    let out: Vec<Relationship> = Vec.with_capacity(rels.len())
+    for r in move std.mem.take(mut rels) {
+        if out.len() > 0u64 && out[out.len() - 1u64].symbol == r.symbol {
+            let last = out.len() - 1u64
+            out[last].is_reference = out[last].is_reference || r.is_reference
+            out[last].is_implementation = out[last].is_implementation || r.is_implementation
+            out[last].is_type_definition = out[last].is_type_definition || r.is_type_definition
+        } else {
+            out.push(move r)
+        }
+    }
+    rels = move out
+}

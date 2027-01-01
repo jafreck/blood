@@ -1,0 +1,324 @@
+/// Unit tests for `blood.scip` symbol grammar, `LineIndex`, streaming protobuf wire codec,
+/// semantic verifier, and `protoc` outside judge.
+namespace blood.scip
+
+test "scip symbol formatting and grammar validation" {
+    let pkg = PackageCoord { name: "demo", version: "0.1.0" }
+    let fn_sym = format_symbol(pkg, [
+        .Namespace { name: "shop" },
+        .Namespace { name: "cart" },
+        .Method { name: "add" },
+    ])
+    assert fn_sym == "scip-blood blood demo 0.1.0 shop/cart/add()."
+    assert validate_symbol(fn_sym)
+
+    let method_sym = format_symbol(pkg, [
+        .Namespace { name: "shop" },
+        .Type { name: "Line" },
+        .Method { name: "show", disambiguator: "std.Show" },
+    ])
+    assert method_sym == "scip-blood blood demo 0.1.0 shop/Line#show(std$2eShow)."
+    assert validate_symbol(method_sym)
+
+    let under_sym = format_symbol(pkg, [
+        .Namespace { name: "shop" },
+        .Type { name: "Line" },
+        .Method { name: "show", disambiguator: "std_Show" },
+    ])
+    let dollar_sym = format_symbol(pkg, [
+        .Namespace { name: "shop" },
+        .Type { name: "Line" },
+        .Method { name: "show", disambiguator: "std$2eShow" },
+    ])
+    assert method_sym != under_sym && method_sym != dollar_sym && under_sym != dollar_sym
+    assert validate_symbol(under_sym) && validate_symbol(dollar_sym)
+    assert format_symbol(pkg, []) == ""
+    assert format_symbol(pkg, [.Namespace { name: "" }]) == ""
+    assert extend_symbol(fn_sym, .Term { name: "" }) == fn_sym
+
+    let escaped = format_symbol(PackageCoord { name: "my pkg", version: "" }, [
+        .Namespace { name: "a.b" },
+        .Term { name: "weird`name" },
+    ])
+    assert escaped == "scip-blood blood my  pkg . `a.b`/`weird``name`."
+    assert validate_symbol(escaped)
+
+    let tp = extend_symbol(fn_sym, .TypeParameter { name: "T" })
+    assert tp == "scip-blood blood demo 0.1.0 shop/cart/add().[T]"
+    assert validate_symbol(tp)
+
+    assert local_symbol(0u64) == "local 0"
+    assert validate_symbol("local 0")
+    assert is_local_symbol("local 42")
+    assert !validate_symbol("")
+    assert !validate_symbol("local ")
+    assert !validate_symbol("local a b")
+    assert !validate_symbol("scip-blood blood demo 0.1.0 ")
+    assert !validate_symbol("scip-blood blood demo 0.1.0 `simple`.")
+}
+
+priv fn sample_index() -> Index {
+    let pkg = PackageCoord { name: "demo", version: "0.1.0" }
+    let type_sym = format_symbol(pkg, [.Namespace { name: "demo" }, .Type { name: "Point" }])
+    let field_sym = extend_symbol(type_sym, .Term { name: "x" })
+    let fn_sym = format_symbol(pkg, [.Namespace { name: "demo" }, .Method { name: "get_x" }])
+    let ext_sym = format_symbol(PackageCoord { name: "std", version: "0.0.28" }, [
+        .Namespace { name: "std" },
+        .Type { name: "Show" },
+    ])
+    let loc_sym = local_symbol(0u64)
+
+    let doc = Document {
+        language: SCIP_LANGUAGE,
+        relative_path: "src/main.blood",
+        position_encoding: .Utf8CodeUnitOffsetFromLineStart,
+        occurrences: [
+            Occurrence {
+                range: Range.single(1i32, 11i32, 16i32),
+                symbol: type_sym.clone(),
+                symbol_roles: ROLE_DEFINITION,
+                syntax_kind: .IdentifierType,
+                enclosing_range: .Some(Range.multi(1i32, 0i32, 3i32, 1i32)),
+            },
+            Occurrence {
+                range: Range.single(2i32, 4i32, 5i32),
+                symbol: field_sym.clone(),
+                symbol_roles: ROLE_DEFINITION,
+                syntax_kind: .Identifier,
+            },
+            Occurrence {
+                range: Range.single(5i32, 7i32, 12i32),
+                symbol: fn_sym.clone(),
+                symbol_roles: ROLE_DEFINITION,
+                syntax_kind: .IdentifierFunctionDefinition,
+                enclosing_range: .Some(Range.multi(5i32, 0i32, 7i32, 1i32)),
+            },
+            Occurrence {
+                range: Range.single(5i32, 13i32, 14i32),
+                symbol: loc_sym.clone(),
+                symbol_roles: ROLE_DEFINITION,
+                syntax_kind: .IdentifierParameter,
+            },
+            Occurrence {
+                range: Range.single(5i32, 16i32, 21i32),
+                symbol: type_sym.clone(),
+                symbol_roles: ROLE_READ_ACCESS,
+                syntax_kind: .IdentifierType,
+            },
+            Occurrence {
+                range: Range.single(6i32, 4i32, 5i32),
+                symbol: loc_sym.clone(),
+                symbol_roles: ROLE_READ_ACCESS,
+                syntax_kind: .IdentifierLocal,
+            },
+            Occurrence {
+                range: Range.single(6i32, 6i32, 7i32),
+                symbol: field_sym.clone(),
+                symbol_roles: ROLE_READ_ACCESS,
+                syntax_kind: .Identifier,
+            },
+        ],
+        symbols: [
+            SymbolInformation {
+                symbol: field_sym,
+                kind: .Field,
+                display_name: "x",
+            },
+            SymbolInformation {
+                symbol: type_sym.clone(),
+                documentation: ["A 2D point."],
+                relationships: [Relationship { symbol: ext_sym.clone(), is_implementation: true }],
+                kind: .Struct,
+                display_name: "Point",
+                signature_documentation: .Some(Signature {
+                    language: SCIP_LANGUAGE,
+                    text: "pub struct Point",
+                }),
+            },
+            SymbolInformation {
+                symbol: fn_sym.clone(),
+                kind: .Function,
+                display_name: "get_x",
+            },
+            SymbolInformation {
+                symbol: loc_sym,
+                kind: .Parameter,
+                display_name: "p",
+                enclosing_symbol: fn_sym,
+            },
+        ],
+    }
+
+    Index {
+        metadata: .Some(Metadata {
+            tool_info: .Some(ToolInfo {
+                name: "blood",
+                version: "0.0.28",
+                arguments: ["scip"],
+            }),
+            project_root: "file:///tmp/demo",
+            text_document_encoding: .Utf8,
+        }),
+        documents: [doc],
+        external_symbols: [
+            SymbolInformation {
+                symbol: ext_sym,
+                kind: .Trait,
+                display_name: "Show",
+            },
+        ],
+    }
+}
+
+priv fn test_encode_index(idx: Index) -> Vec<u8> {
+    let meta = idx.metadata ?? Metadata {}
+    let sw = ScipStreamWriter.start(meta)
+    for doc in idx.documents {
+        let db = encode_document(doc)
+        sw.push_encoded_document(db.view_of())
+    }
+    for ext in idx.external_symbols {
+        sw.push_external_symbol(ext)
+    }
+    sw.finish()
+}
+
+test "scip semantic verifier accepts valid index and rejects overlapping, unsorted, and malformed inputs" {
+    let ok_idx = sample_index()
+    assert verify_index(ok_idx).len() == 0u64
+
+    let bad = sample_index()
+    bad.documents[0].relative_path = "/abs/main.blood"
+    bad.documents[0].symbols[0].enclosing_symbol = bad.documents[0].symbols[1].symbol.clone()
+    // Overlapping range with the previous occurrence [6:6, 6:7).
+    bad.documents[0].occurrences.push(Occurrence {
+        range: Range.single(6i32, 6i32, 8i32),
+        symbol: "local 0",
+        symbol_roles: ROLE_READ_ACCESS,
+        syntax_kind: .IdentifierLocal,
+    })
+    // Unsorted + undefined local.
+    bad.documents[0].occurrences.push(Occurrence {
+        range: Range.single(0i32, 0i32, 2i32),
+        symbol: "local 99",
+        symbol_roles: ROLE_READ_ACCESS,
+        syntax_kind: .IdentifierLocal,
+    })
+    let issues = verify_index(bad)
+    assert issues.len() >= 5u64
+}
+
+test "scip golden protobuf wire-byte vectors and chunked stream equivalence" {
+    // 1. Metadata(ToolInfo{name="b", version="1", arguments=["a"]}) golden wire bytes:
+    // Index.metadata (tag 0x0a, len 11) -> Metadata.tool_info (tag 0x12, len 9) -> ToolInfo fields 1, 2, 3.
+    let meta_bytes = ScipStreamWriter.start(Metadata {
+        tool_info: .Some(ToolInfo {
+            name: "b",
+            version: "1",
+            arguments: ["a"],
+        }),
+        text_document_encoding: .Unspecified,
+    }).finish()
+    assert meta_bytes == [
+        0x0au8, 0x0bu8,
+        0x12u8, 0x09u8,
+        0x0au8, 0x01u8, 0x62u8,
+        0x12u8, 0x01u8, 0x31u8,
+        0x1au8, 0x01u8, 0x61u8,
+    ]
+
+    // 2. Document(occurrences=[occ]) with modern `single_line_range` (field 8) only (no deprecated field 1):
+    let occ = Occurrence {
+        range: Range.single(2i32, 4i32, 9i32),
+        symbol: "local 0",
+        symbol_roles: ROLE_DEFINITION,
+        syntax_kind: .IdentifierLocal,
+    }
+    let doc_bytes = encode_document(Document {
+        occurrences: [occ],
+        position_encoding: .Unspecified,
+    })
+    assert doc_bytes == [
+        0x12u8, 0x15u8,
+        0x42u8, 0x06u8, 0x08u8, 0x02u8, 0x10u8, 0x04u8, 0x18u8, 0x09u8,
+        0x12u8, 0x07u8, 0x6cu8, 0x6fu8, 0x63u8, 0x61u8, 0x6cu8, 0x20u8, 0x30u8,
+        0x18u8, 0x01u8,
+        0x28u8, 0x0cu8,
+    ]
+
+    // 3. Zero-coordinate SingleLineRange still emits the oneof presence header (0x42, 0x00).
+    let zero_doc = encode_document(Document {
+        occurrences: [Occurrence {
+            range: Range.single(0i32, 0i32, 0i32),
+            symbol: "local 0",
+            symbol_roles: ROLE_DEFINITION,
+            syntax_kind: .IdentifierLocal,
+        }],
+        position_encoding: .Unspecified,
+    })
+    assert zero_doc[0] == 0x12u8 && zero_doc[2] == 0x42u8 && zero_doc[3] == 0x00u8
+
+    // 4. MultiLineRange (field 9 = 0x4a) and MultiLineEnclosingRange (field 11 = 0x5a).
+    let multi_doc = encode_document(Document {
+        occurrences: [Occurrence {
+            range: Range.multi(1i32, 2i32, 3i32, 4i32),
+            symbol: "local 0",
+            symbol_roles: ROLE_READ_ACCESS,
+            syntax_kind: .Identifier,
+            enclosing_range: .Some(Range.multi(1i32, 0i32, 4i32, 1i32)),
+        }],
+        position_encoding: .Unspecified,
+    })
+    // Document.occurrences (0x12) -> MultiLineRange (0x4a, len 8: 1,2,3,4).
+    assert multi_doc[0] == 0x12u8 && multi_doc[2] == 0x4au8 && multi_doc[3] == 0x08u8
+
+    // 5. Chunked `ScipStreamWriter` flushing produces byte-for-byte identical bytes to unchunked.
+    let original = sample_index()
+    let whole = test_encode_index(original)
+    let meta = original.metadata ?? Metadata {}
+    let sw = ScipStreamWriter.start(meta, 64u64)
+    let streamed: Vec<u8> = []
+    assert sw.buffered_len() > 0u64
+    for b in sw.buffered_bytes() { streamed.push(b) }
+    sw.clear_buffer()
+    assert sw.buffered_len() == 0u64
+    for doc in original.documents {
+        let db = encode_document(doc)
+        sw.push_encoded_document(db.view_of())
+        for b in sw.buffered_bytes() { streamed.push(b) }
+        sw.clear_buffer()
+    }
+    for ext in original.external_symbols {
+        sw.push_external_symbol(ext)
+        for b in sw.buffered_bytes() { streamed.push(b) }
+        sw.clear_buffer()
+    }
+    let tail = sw.finish()
+    for b in tail { streamed.push(b) }
+    assert streamed == whole
+}
+
+test "scip wire output decodes cleanly with protoc against scip.proto" {
+    let sample = sample_index()
+    assert verify_index(sample).len() == 0u64
+    let bytes = test_encode_index(sample)
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        if protoc_decode_index(bytes.view_of()) is .Some(res) {
+            match res {
+                .Ok(textproto) => {
+                    assert textproto.contains("name: \"blood\"")
+                    assert textproto.contains("relative_path: \"src/main.blood\"")
+                    assert textproto.contains("single_line_range")
+                    assert textproto.contains("multi_line_enclosing_range")
+                    assert textproto.contains("UTF8CodeUnitOffsetFromLineStart")
+                    assert textproto.contains("external_symbols")
+                    assert !textproto.contains("\n  range:")
+                }
+                .Err(err) => {
+                    assert err == ""
+                }
+            }
+        }
+    }
+}

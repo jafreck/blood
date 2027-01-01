@@ -13,7 +13,7 @@ priv fn k2_read_open_with(move prep: Qv2Prepared, move ids: Option<blood.store_v
     let read = K2Read {
         pin: prep.pin, request: prep.request, lib: prep.lib, root: prep.root, branch: prep.branch, dirty: prep.dirty, catalog_slot: prep.catalog_slot,
         defs: [], by_id: Map.new(), by_id_names: Map.new(), by_stem: Map.new(), by_display: Map.new(), public_names: [], captured, skipped: 0u64,
-        decls: prep.decls, decl_at, sites: prep.sites, ids, std_text
+        decls: prep.decls, decl_at, sites: prep.sites, ids, std_text, pkg_versions: prep.pkg_versions
     }
     match lazy_rows {
         Option.Some(rows) => {
@@ -1633,6 +1633,7 @@ pub fn qv2_read_run(inv: CliInvocation, root: str, mut lib: QueryStd, identity: 
             _ => k2_exec_show_many(mut read, names, mode, fmt)
         }
         Command.Query { cmd } => k2_exec_query(mut read, cmd, fmt)
+        Command.Scip { req } => k2_exec_scip(mut read, req, inv, fmt)
         _ => return blood.diag.Rendered { text: "error: this verb is not a read command\n", code: 2u8 }
     }
     k2_label_catalog_slot(slot, fmt, move out)

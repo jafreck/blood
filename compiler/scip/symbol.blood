@@ -1,0 +1,247 @@
+/// SCIP symbol grammar formatter and path validator.
+///
+/// Implements the `<symbol>` grammar from `compiler/scip/scip.proto`:
+/// ```text
+/// <symbol>               ::= <scheme> ' ' <package> ' ' (<descriptor>)+ | 'local ' <local-id>
+/// <package>              ::= <manager> ' ' <package-name> ' ' <version>
+/// <descriptor>           ::= <namespace> | <type> | <term> | <method> | <type-parameter>
+/// <identifier-character> ::= '_' | '+' | '-' | '$' | ASCII letter or digit
+/// ```
+namespace blood.scip
+
+/// One descriptor segment emitted in a global SCIP symbol.
+@derive(Eq, Show)
+pub enum Descriptor {
+    /// `<name>/`
+    Namespace { name: str }
+    /// `<name>#`
+    Type { name: str }
+    /// `<name>.`
+    Term { name: str }
+    /// `<name>(<disambiguator>).`
+    Method { name: str, disambiguator: str = "" }
+    /// `[<name>]`
+    TypeParameter { name: str }
+}
+
+/// Package coordinates carried by every global SCIP symbol.
+@derive(Eq, Show)
+pub struct PackageCoord {
+    pub scheme: str = SCIP_SCHEME
+    pub manager: str = SCIP_MANAGER
+    pub name: str = "."
+    pub version: str = "."
+}
+
+/// Whether `b` is a SCIP `<identifier-character>` (`_`, `+`, `-`, `$`, ASCII letter or digit).
+priv fn is_simple_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '+'
+        || b == '-'
+        || b == '$'
+}
+
+/// Whether `s` is a valid non-empty `<simple-identifier>`.
+priv fn is_simple_ident(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0u64 { return false }
+    for i in 0u64..n {
+        if !is_simple_ident_byte(b[i]) { return false }
+    }
+    true
+}
+
+/// Appends a space-escaped SCIP header token (`scheme`, `manager`, `package-name`, `version`),
+/// doubling spaces and emitting `empty_placeholder` when `s` is empty.
+priv fn push_space_escaped(mut out: std.bytes.Bytes, s: str, empty_placeholder: str) {
+    let b: [u8] = s
+    let n = b.len()
+    if n == 0u64 {
+        out.push_str(empty_placeholder)
+        return
+    }
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == ' ' {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
+            out.push_bytes([' ', ' '])
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n { out.push_bytes(b[run_start..n]) }
+}
+
+/// Appends a SCIP `<identifier>`: bare if all bytes are `<identifier-character>`, otherwise
+/// wrapped in backticks with inner backticks doubled.
+priv fn push_escaped_ident(mut out: std.bytes.Bytes, name: str) {
+    let b: [u8] = name
+    let n = b.len()
+    let simple = n > 0u64
+    if simple {
+        for i in 0u64..n {
+            if !is_simple_ident_byte(b[i]) {
+                simple = false
+                break
+            }
+        }
+    }
+    if simple {
+        out.push_bytes(b)
+        return
+    }
+    out.push_byte('`')
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == '`' {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
+            out.push_bytes(['`', '`'])
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n { out.push_bytes(b[run_start..n]) }
+    out.push_byte('`')
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+/// Appends an injectively escaped `<method-disambiguator>` using only SCIP
+/// `<identifier-character>` bytes (`$` escapes itself as `$$` and any non-simple byte as `$xx`).
+priv fn push_disambiguator(mut out: std.bytes.Bytes, raw: str) {
+    let b: [u8] = raw
+    let n = b.len()
+    let run_start: u64 = 0u64
+    for i in 0u64..n {
+        let c = b[i]
+        if c == '$' {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
+            out.push_bytes(['$', '$'])
+            run_start = i + 1u64
+        } else if !is_simple_ident_byte(c) {
+            if i > run_start { out.push_bytes(b[run_start..i]) }
+            out.push_byte('$')
+            out.push_byte(hex_nibble((c >> 4u8) & 15u8))
+            out.push_byte(hex_nibble(c & 15u8))
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n { out.push_bytes(b[run_start..n]) }
+}
+
+/// Appends one formatted `Descriptor` onto `out`.
+priv fn push_descriptor(mut out: std.bytes.Bytes, d: Descriptor) {
+    match d {
+        .Namespace { name } => {
+            push_escaped_ident(mut out, name)
+            out.push_byte('/')
+        }
+        .Type { name } => {
+            push_escaped_ident(mut out, name)
+            out.push_byte('#')
+        }
+        .Term { name } => {
+            push_escaped_ident(mut out, name)
+            out.push_byte('.')
+        }
+        .Method { name, disambiguator } => {
+            push_escaped_ident(mut out, name)
+            out.push_byte('(')
+            if disambiguator.len() > 0u64 {
+                push_disambiguator(mut out, disambiguator)
+            }
+            out.push_str(").")
+        }
+        .TypeParameter { name } => {
+            out.push_byte('[')
+            push_escaped_ident(mut out, name)
+            out.push_byte(']')
+        }
+    }
+}
+
+priv fn descriptor_has_empty_name(d: Descriptor) -> bool {
+    match d {
+        .Namespace { name } | .Type { name } | .Term { name } | .Method { name, .. } | .TypeParameter { name } =>
+            name.len() == 0u64
+    }
+}
+
+/// Formats a global SCIP symbol string from `pkg` and one or more `descriptors`.
+/// Returns `""` when `descriptors` is empty or any descriptor has an empty name so a
+/// grammar-invalid symbol is never emitted.
+pub fn format_symbol(pkg: PackageCoord, descriptors: [Descriptor]) -> str {
+    if descriptors.len == 0u64 { return "" }
+    for d in descriptors {
+        if descriptor_has_empty_name(d) { return "" }
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let scheme = if pkg.scheme.len() == 0u64 || pkg.scheme.starts_with("local") { SCIP_SCHEME } else { pkg.scheme }
+    push_space_escaped(mut out, scheme, SCIP_SCHEME)
+    out.push_byte(' ')
+    push_space_escaped(mut out, pkg.manager, ".")
+    out.push_byte(' ')
+    push_space_escaped(mut out, pkg.name, ".")
+    out.push_byte(' ')
+    push_space_escaped(mut out, pkg.version, ".")
+    out.push_byte(' ')
+    for d in descriptors {
+        push_descriptor(mut out, d)
+    }
+    out.to_str() ?? ""
+}
+
+/// Appends one additional descriptor to an existing global SCIP symbol string.
+/// Returns `base` unchanged if `d` has an empty name.
+pub fn extend_symbol(base: str, d: Descriptor) -> str {
+    if base.len() == 0u64 || descriptor_has_empty_name(d) { return base.clone() }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 24u64)
+    out.push_str(base)
+    push_descriptor(mut out, d)
+    out.to_str() ?? base.clone()
+}
+
+/// Formats a document-local SCIP symbol (`"local N"`).
+pub fn local_symbol(id: u64) -> str {
+    "local $id"
+}
+
+/// Builds namespace descriptors for a dotted Blood namespace (`"std.sys"` -> `[std/, sys/]`).
+pub fn push_namespace_descriptors(mut out: Vec<Descriptor>, ns: str) {
+    if ns.len() == 0u64 { return }
+    for seg in ns.split(".") {
+        if seg.len() > 0u64 {
+            out.push(.Namespace { name: seg.clone() })
+        }
+    }
+}
+
+/// Whether `rel` obeys all `Document.relative_path` rules in `scip.proto`:
+/// non-empty, no leading `/`, no `\`, no `//`, no `.` or `..` segments.
+pub fn is_canonical_relative_path(rel: str) -> bool {
+    let b: [u8] = rel
+    let n = b.len()
+    if n == 0u64 { return false }
+    if b[0u64] == '/' || b[n - 1u64] == '/' { return false }
+    let seg_start: u64 = 0u64
+    for i in 0u64..n {
+        let c = b[i]
+        if c == '\\' { return false }
+        if c == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 { return false }
+            if seg_len == 1u64 && b[seg_start] == '.' { return false }
+            if seg_len == 2u64 && b[seg_start] == '.' && b[seg_start + 1u64] == '.' { return false }
+            seg_start = i + 1u64
+        }
+    }
+    let last_len = n - seg_start
+    if last_len == 0u64 { return false }
+    if last_len == 1u64 && b[seg_start] == '.' { return false }
+    if last_len == 2u64 && b[seg_start] == '.' && b[seg_start + 1u64] == '.' { return false }
+    true
+}

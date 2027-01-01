@@ -321,46 +321,6 @@ priv fn lsp_uri_for_rel(be: LspBackend, uri_by_rel: Map<str, str>, rel: str) -> 
     lsp_abs_uri(lsp_display_root(be), rel)
 }
 
-priv fn lsp_is_ident_byte(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
-}
-
-priv fn lsp_is_hspace(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 13u8
-}
-
-/// Skips one `@attr` (plus optional balanced `(...)` arguments on the same/following lines),
-/// returning the byte index right after it.
-priv fn lsp_skip_attr(raw: [u8], start: u64, limit: u64) -> u64 {
-    let p = start + 1u64
-    while p < limit && (lsp_is_ident_byte(raw[p]) || raw[p] == 46u8) { p += 1u64 }
-    let q = p
-    while q < limit && lsp_is_hspace(raw[q]) { q += 1u64 }
-    if q < limit && raw[q] == 40u8 {
-        let depth: u64 = 0u64
-        let in_str = false
-        let esc = false
-        p = q
-        while p < limit {
-            let b = raw[p]
-            p += 1u64
-            if in_str {
-                if esc { esc = false }
-                else if b == 92u8 { esc = true }
-                else if b == 34u8 { in_str = false }
-            } else if b == 34u8 {
-                in_str = true
-            } else if b == 40u8 {
-                depth += 1u64
-            } else if b == 41u8 {
-                depth -= 1u64
-                if depth == 0u64 { break }
-            }
-        }
-    }
-    p
-}
-
 @derive(Copy)
 priv enum LspLabelKind {
     Ident
@@ -370,24 +330,10 @@ priv enum LspLabelKind {
 /// Finds the last whole single-segment identifier matching `label` (including `r#`-prefixed
 /// spellings) in `raw[lo..hi]`.
 priv fn lsp_find_last_ident(raw: [u8], label: str, lo: u64, hi: u64) -> Option<blood.lsp.ByteSpan> {
-    let m = label.len()
-    let n = raw.len()
-    if m == 0 || hi < lo || hi - lo < m { return .None }
-    let found: Option<blood.lsp.ByteSpan> = .None
-    let i = lo
-    while hi - i >= m {
-        let before_ok = i == 0 || !lsp_is_ident_byte(raw[i - 1])
-        if before_ok && lsp_nav_read_ident_span(raw, i, hi) is .Some(head) {
-            let after_ok = head.hi == n || !lsp_is_ident_byte(raw[head.hi])
-            if after_ok && lsp_nav_ident_matches(raw, head, label) {
-                found = .Some(head)
-            }
-            i = head.hi
-        } else {
-            i += 1
-        }
+    match nav_find_last_ident(raw, label, lo, hi) {
+        .Some(sp) => .Some(blood.lsp.ByteSpan.new(sp.lo, sp.hi))
+        .None => .None
     }
-    found
 }
 
 /// Locates `label` as the declared identifier (or trailing dotted suffix) or decoded quoted
