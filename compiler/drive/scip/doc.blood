@@ -33,6 +33,7 @@ priv fn scip_push_span_occ(
 ) {
     let a = if lo <= hi { lo } else { hi }
     let b = if lo <= hi { hi } else { lo }
+    if a >= b || symbol.len() == 0u64 { return }
     occs.push(ScipPendingOcc {
         lo: a,
         hi: b,
@@ -56,6 +57,7 @@ priv fn scip_push_span_occ_enc(
 ) {
     let a = if lo <= hi { lo } else { hi }
     let b = if lo <= hi { hi } else { lo }
+    if a >= b || symbol.len() == 0u64 { return }
     let ea = if enc_lo <= enc_hi { enc_lo } else { enc_hi }
     let eb = if enc_lo <= enc_hi { enc_hi } else { enc_lo }
     let has_enc = ea <= a && b <= eb
@@ -290,7 +292,8 @@ priv fn scip_expr_token_span(
 }
 
 /// Scans dot-separated identifier segments starting at `span.lo` (skipping optional `@` for
-/// attributes). Stops after `max_segs` segments when `max_segs > 0`.
+/// attributes and balanced `<...>` generic arguments between segments). Stops after `max_segs`
+/// segments when `max_segs > 0`.
 priv fn scip_scan_path_segs(raw: [u8], span: blood.TextSpan, max_segs: u64) -> Vec<NavSpan> {
     let out: Vec<NavSpan> = []
     let limit = if span.hi.to_u64() <= raw.len { span.hi.to_u64() } else { raw.len }
@@ -303,6 +306,26 @@ priv fn scip_scan_path_segs(raw: [u8], span: blood.TextSpan, max_segs: u64) -> V
         let .Some(seg) = nav_read_ident_span(raw, p, limit) else { break }
         out.push(seg)
         let after = nav_skip_ws_comments(raw, seg.hi, limit)
+        if after < limit && raw[after] == '<' {
+            let depth: u64 = 1u64
+            let q = after + 1u64
+            while q < limit && depth > 0u64 {
+                q = nav_skip_ws_comments(raw, q, limit)
+                if q >= limit { break }
+                let b = raw[q]
+                if b == '<' {
+                    depth += 1u64
+                    q += 1u64
+                } else if b == '>' {
+                    depth -= 1u64
+                    q += 1u64
+                } else {
+                    q += 1u64
+                }
+            }
+            if depth != 0u64 { break }
+            after = nav_skip_ws_comments(raw, q, limit)
+        }
         if after >= limit || raw[after] != '.' { break }
         p = nav_skip_ws_comments(raw, after + 1u64, limit)
     }
@@ -1071,9 +1094,10 @@ priv fn scip_emit_surface_refs(
     }
 }
 
-/// Deduplicates occurrences with identical `(lo, hi, symbol)` (merging roles/syntax/enclosing_range),
+/// Coalesces occurrences with identical `(lo, hi, symbol)` (merging roles/syntax/enclosing_range),
 /// resolves overlapping spans by explicit definition + source precedence (`TypedCore` > `RefSite`
-/// > lexical), and converts the surviving sorted spans to SCIP `Range`s in one O(N + L) pass.
+/// > lexical), ignores empty spans so they can never erase real tokens, and converts the surviving
+/// sorted spans to SCIP `Range`s in one O(N + L) pass.
 priv fn scip_merge_occurrences(mut occs: Vec<ScipPendingOcc>, raw: [u8]) -> Vec<blood.scip.Occurrence> {
     if occs.len() > 1u64 {
         occs.sort_by(|a: ScipPendingOcc, b: ScipPendingOcc| -> Ordering {
@@ -1093,24 +1117,37 @@ priv fn scip_merge_occurrences(mut occs: Vec<ScipPendingOcc>, raw: [u8]) -> Vec<
             }
         })
     }
-    let kept: Vec<ScipPendingOcc> = Vec.with_capacity(occs.len())
+    // Phase 1: drop empty spans and coalesce identical `(lo, hi, symbol)` records before overlap
+    // resolution so a symbol's combined `ROLE_DEFINITION` and max `priority` are final before
+    // competing against distinct symbols at the same or overlapping spans.
+    let coalesced: Vec<ScipPendingOcc> = Vec.with_capacity(occs.len())
     for item in move std.mem.take(mut occs) {
-        if kept.len() > 0u64 {
-            let last = kept.len() - 1u64
-            let same_span = kept[last].lo == item.lo && kept[last].hi == item.hi
-            if same_span && kept[last].symbol == item.symbol {
-                kept[last].symbol_roles = kept[last].symbol_roles | item.symbol_roles
-                if item.priority > kept[last].priority { kept[last].priority = item.priority }
-                if kept[last].syntax_kind is .Unspecified && !(item.syntax_kind is .Unspecified) {
-                    kept[last].syntax_kind = item.syntax_kind
+        if item.lo >= item.hi || item.symbol.len() == 0u64 { continue }
+        if coalesced.len() > 0u64 {
+            let last = coalesced.len() - 1u64
+            if coalesced[last].lo == item.lo && coalesced[last].hi == item.hi && coalesced[last].symbol == item.symbol {
+                coalesced[last].symbol_roles = coalesced[last].symbol_roles | item.symbol_roles
+                if item.priority > coalesced[last].priority { coalesced[last].priority = item.priority }
+                if coalesced[last].syntax_kind is .Unspecified && !(item.syntax_kind is .Unspecified) {
+                    coalesced[last].syntax_kind = item.syntax_kind
                 }
-                if !kept[last].has_enclosing && item.has_enclosing {
-                    kept[last].has_enclosing = true
-                    kept[last].enc_lo = item.enc_lo
-                    kept[last].enc_hi = item.enc_hi
+                if !coalesced[last].has_enclosing && item.has_enclosing {
+                    coalesced[last].has_enclosing = true
+                    coalesced[last].enc_lo = item.enc_lo
+                    coalesced[last].enc_hi = item.enc_hi
                 }
                 continue
             }
+        }
+        coalesced.push(move item)
+    }
+
+    // Phase 2: resolve coincident and overlapping distinct symbols by explicit precedence.
+    let kept: Vec<ScipPendingOcc> = Vec.with_capacity(coalesced.len())
+    for item in move coalesced {
+        if kept.len() > 0u64 {
+            let last = kept.len() - 1u64
+            let same_span = kept[last].lo == item.lo && kept[last].hi == item.hi
             // Half-open spans `[a.lo, a.hi)` and `[b.lo, b.hi)` overlap iff `a.lo < b.hi && b.lo < a.hi`.
             if kept[last].lo < item.hi && item.lo < kept[last].hi {
                 let last_is_def = (kept[last].symbol_roles & blood.scip.ROLE_DEFINITION) != 0i32

@@ -123,7 +123,9 @@ priv fn scip_external_sets_for_defs(defs: [K2Def], has_std_lib: bool) -> ScipExt
     for d in defs {
         if d.trust is blood.PackageTrust.Std {
             let _ = std_pkgs.insert_str_view(d.name.pkg)
-            let _ = external_pkgs.insert_str_view(d.name.pkg)
+            if has_std_lib || d.path.len() == 0u64 || blood.pkg_root_holds(blood.host.EXTERNAL_PACKAGE_PREFIX, d.path) {
+                let _ = external_pkgs.insert_str_view(d.name.pkg)
+            }
         } else if blood.pkg_root_holds(blood.host.EXTERNAL_PACKAGE_PREFIX, d.path) {
             let _ = external_pkgs.insert_str_view(d.name.pkg)
         }
@@ -239,6 +241,10 @@ priv fn k2_exec_scip(
         }
     }
     target_paths.sort()
+    if req.paths.len() > 0u64 && target_paths.len() == 0u64 {
+        let joined = std.text.join(req.paths, ", ")
+        return k2_render_query_message("scope", "no source files matched path filter: $joined", fmt)
+    }
 
     if k2_need_rendered_fmt(mut read, target_rows, true, fmt) is .Some(err) {
         return err

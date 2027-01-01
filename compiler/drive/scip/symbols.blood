@@ -232,13 +232,16 @@ priv fn scip_anchor_def(full_src: str, d: K2Def, allow_span: bool) -> (bool, Nav
 }
 
 /// Maps a Blood `K2Def` package name & trust level to a SCIP `PackageCoord`.
+///
+/// Built-in `.Std` and `.Compiler` packages always emit `BLOOD_VERSION` so in-repo indexing and
+/// downstream indexing against a sealed `std-store` agree on identical symbol coordinates.
 priv fn scip_pkg_coord(pkg: str, trust: blood.PackageTrust, pkg_versions: Map<str, str>) -> blood.scip.PackageCoord {
-    let ver: str = match pkg_versions.get_view_str(pkg) {
-        .Some(v) if v.len() > 0u64 => v.to_owned()
-        _ => if trust is blood.PackageTrust.Std | blood.PackageTrust.Compiler {
-            blood.BLOOD_VERSION.clone()
-        } else {
-            "."
+    let ver: str = if trust is blood.PackageTrust.Std | blood.PackageTrust.Compiler {
+        blood.BLOOD_VERSION.clone()
+    } else {
+        match pkg_versions.get_view_str(pkg) {
+            .Some(v) if v.len() > 0u64 => v.to_owned()
+            _ => "."
         }
     }
     let name: str = if pkg.len() > 0u64 { pkg.clone() } else { "." }
@@ -452,8 +455,7 @@ priv fn scip_format_def_symbol(
                 .Some(dot_at) => label[0u64..dot_at]
                 .None => ""
             }
-            let owner_is_priv = d.private
-                && rel.len() > 0u64
+            let owner_is_priv = rel.len() > 0u64
                 && priv_types.contains_str("${d.name.pkg}\n${d.name.ns}\n$owner_label\n$rel")
             if owner_is_priv {
                 descs.push(.Namespace { name: rel.clone() })
@@ -615,7 +617,8 @@ priv fn scip_build_workspace_index(
 ) -> ScipWorkspaceIndex {
     let ix = ScipWorkspaceIndex { std_prelude: blood.resolve.std_prelude() }
     let n_kept = kept_rows.len()
-    let by_pkg_ns_label: Map<str, u64> = Map.with_capacity(n_kept)
+    let pub_by_pkg_ns_label: Map<str, u64> = Map.with_capacity(n_kept)
+    let priv_by_pkg_ns_label_rel: Map<str, u64> = Map.new()
     let priv_types = Set.new<str>()
     for row in kept_rows {
         let d = read.defs[row]
@@ -685,18 +688,47 @@ priv fn scip_build_workspace_index(
             }
         }
         if e.tag == "struct" || e.tag == "enum" || e.tag == "trait" || e.tag == "service" || e.tag == "layer" || e.tag == "refined" || e.tag == "alias" {
-            by_pkg_ns_label.insert("${e.pkg}\n${e.ns}\n${e.label}", out_idx)
+            if e.is_private {
+                if e.rel.len() > 0u64 {
+                    priv_by_pkg_ns_label_rel.insert("${e.pkg}\n${e.ns}\n${e.label}\n${e.rel}", out_idx)
+                }
+            } else {
+                pub_by_pkg_ns_label.insert("${e.pkg}\n${e.ns}\n${e.label}", out_idx)
+            }
         }
     }
 
     // Link companion functions (`Point.sum`) to their owning type (`Point`) so static calls
     // (`Point.sum(p)`) emit occurrences on BOTH the receiver type and the companion method.
+    // File-private types are keyed by `(pkg, ns, label, rel)` so same-namespace sibling files
+    // declaring colliding `priv` types never cross-link each other's companions.
     for out_idx in 0u64..ix.defs.len() {
         let e = ix.defs[out_idx]
         if !e.is_companion { continue }
         if k2_last_dot(e.label) is .Some(dot_at) {
             let owner_label = e.label[0u64..dot_at]
-            if by_pkg_ns_label.get_cloned_str("${e.pkg}\n${e.ns}\n$owner_label") is .Some(oi) {
+            let pub_key = "${e.pkg}\n${e.ns}\n$owner_label"
+            let owner_opt: Option<u64> = if e.is_private {
+                let priv_opt: Option<u64> = if e.rel.len() > 0u64 {
+                    priv_by_pkg_ns_label_rel.get_cloned_str("$pub_key\n${e.rel}")
+                } else {
+                    .None
+                }
+                match priv_opt {
+                    .Some(oi) => .Some(oi)
+                    .None => pub_by_pkg_ns_label.get_cloned_str(pub_key)
+                }
+            } else {
+                match pub_by_pkg_ns_label.get_cloned_str(pub_key) {
+                    .Some(oi) => .Some(oi)
+                    .None => if e.rel.len() > 0u64 {
+                        priv_by_pkg_ns_label_rel.get_cloned_str("$pub_key\n${e.rel}")
+                    } else {
+                        .None
+                    }
+                }
+            }
+            if owner_opt is .Some(oi) {
                 ix.defs[out_idx].owner_def = .Some(oi)
             }
         }

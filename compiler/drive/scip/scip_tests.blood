@@ -53,13 +53,15 @@ priv fn scip_assert_valid(idx: blood.scip.Index, raw: [u8]) needs { std.sys.Fs, 
     }
     assert issues.len() == 0u64
     assert raw.len > 0u64
-    if blood.scip.protoc_decode_index(raw) is .Some(pres) {
-        match pres {
-            .Ok(tp) => {
-                assert tp.contains("name: \"blood\"")
-                assert !tp.contains("\n  range:")
+    if !(std.os.target() is .Windows | .Wasm) {
+        if blood.scip.protoc_decode_index(raw) is .Some(pres) {
+            match pres {
+                .Ok(tp) => {
+                    assert tp.contains("name: \"blood\"")
+                    assert !tp.contains("\n  range:")
+                }
+                .Err(err) => assert err == ""
             }
-            .Err(err) => assert err == ""
         }
     }
 }
@@ -151,7 +153,7 @@ test "blood scip CLI parses defaults, flags, and rejects removed non-standard fl
 }
 
 test "blood scip indexes structs, enums, traits, impls, services, layers, companions, locals, and cross-file refs" {
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-e2e")?
         defer { std.os.remove_all(dir) ?? () }
@@ -253,7 +255,7 @@ test "blood scip indexes structs, enums, traits, impls, services, layers, compan
 }
 
 test "blood --read-only-store scip restores frozen anchors and fails closed on drift or missing cache" {
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-readonly")?
         defer { std.os.remove_all(dir) ?? () }
@@ -320,7 +322,7 @@ test "blood --read-only-store scip restores frozen anchors and fails closed on d
 }
 
 test "blood scip emits field writes on mut receivers, implicit pattern fields, unused locals, type-param refs, and member docs" {
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-rich")?
         defer { std.os.remove_all(dir) ?? () }
@@ -382,7 +384,7 @@ test "blood scip emits field writes on mut receivers, implicit pattern fields, u
 }
 
 test "blood scip disambiguates sibling priv items, generic/primitive impls, and reads manifest versions" {
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-disamb")?
         defer { std.os.remove_all(dir) ?? () }
@@ -440,7 +442,7 @@ test "blood scip disambiguates sibling priv items, generic/primitive impls, and 
 }
 
 test "blood scip emits exact ranges, enclosing_range, non-overlapping impls, deep field chains, and cross-file impl rels under filters" {
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-exact")?
         defer { std.os.remove_all(dir) ?? () }
@@ -647,7 +649,7 @@ test "blood scip populates external_symbols, hydrates std-store dots, and keeps 
 }
 
 test "blood scip indexes multi-package workspace with distinct versions cleanly and passes protoc outside judge" {
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-ws-multi")?
         defer { std.os.remove_all(dir) ?? () }
@@ -733,7 +735,7 @@ test "blood scip keeps bare is/catch test patterns as nominal refs and merges oc
     assert !exts.std_pkgs.contains_str("thirdparty")
     assert !exts.external_pkgs.contains_str("app")
 
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-is-catch")?
         defer { std.os.remove_all(dir) ?? () }
@@ -768,7 +770,7 @@ test "blood scip keeps bare is/catch test patterns as nominal refs and merges oc
 }
 
 test "blood scip isolates per-file Names across disjoint workspace packages with colliding priv names" {
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-pkg-iso")?
         defer { std.os.remove_all(dir) ?? () }
@@ -819,7 +821,7 @@ test "blood scip handles compound indexed assigns, raw keyword binders, or-patte
     assert blood.lsp.path_to_uri_in("/tmp/my repo/../src", .Posix)? == "file:///tmp/src"
     assert blood.lsp.path_to_uri_in("\\\\server\\share\\repo", .Windows)? == "file://server/share/repo"
 
-    if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = blood.drive_core.scratch_work_dir("scip-regressions")?
         defer { std.os.remove_all(dir) ?? () }
@@ -927,5 +929,166 @@ test "blood scip handles compound indexed assigns, raw keyword binders, or-patte
         assert v_sym_left.starts_with("local ")
         assert v_sym_left == v_sym_right
         assert v_sym_left == v_sym_use
+    }
+}
+
+test "blood scip isolates sibling priv companions, pins std version, fails closed on unmatched paths, and merges empty/coalesced spans" {
+    // 1. Empty spans strictly inside a real span never erase it, and two-phase coalescing lets
+    // a symbol whose DEF + READ arrive separately beat a non-def regardless of alphabetical order.
+    let merge_raw = std.bytes.of_str("line0\n    Target\n")
+    let pending: Vec<ScipPendingOcc> = [
+        ScipPendingOcc {
+            lo: 10u64,
+            hi: 16u64,
+            symbol: "scip-blood blood demo 0.1.0 demo/Alpha#",
+            symbol_roles: blood.scip.ROLE_READ_ACCESS,
+            syntax_kind: .IdentifierType,
+            priority: SCIP_PRIO_TYPED_CORE,
+        },
+        ScipPendingOcc {
+            lo: 13u64,
+            hi: 13u64,
+            symbol: "local 0",
+            symbol_roles: blood.scip.ROLE_DEFINITION,
+            syntax_kind: .IdentifierLocal,
+            priority: SCIP_PRIO_TYPED_CORE,
+        },
+        ScipPendingOcc {
+            lo: 10u64,
+            hi: 16u64,
+            symbol: "scip-blood blood demo 0.1.0 demo/Zeta#",
+            symbol_roles: blood.scip.ROLE_READ_ACCESS,
+            syntax_kind: .IdentifierType,
+            priority: SCIP_PRIO_RESOLVE,
+        },
+        ScipPendingOcc {
+            lo: 10u64,
+            hi: 16u64,
+            symbol: "scip-blood blood demo 0.1.0 demo/Zeta#",
+            symbol_roles: blood.scip.ROLE_DEFINITION,
+            syntax_kind: .IdentifierType,
+            priority: SCIP_PRIO_TYPED_CORE,
+        },
+    ]
+    let merged = scip_merge_occurrences(mut pending, merge_raw.view_of())
+    assert merged.len() == 1u64
+    assert merged[0].symbol == "scip-blood blood demo 0.1.0 demo/Zeta#"
+    assert (merged[0].symbol_roles & (blood.scip.ROLE_DEFINITION | blood.scip.ROLE_READ_ACCESS))
+        == (blood.scip.ROLE_DEFINITION | blood.scip.ROLE_READ_ACCESS)
+
+    // 2. Generic-qualified paths (`Box<i64>.new`) scan both `Box` and `new`.
+    let gpath = std.bytes.of_str("Box<i64>.new")
+    let gsegs = scip_scan_path_segs(gpath.view_of(), blood.TextSpan { lo: 0u32, hi: gpath.len().to_u32() }, 0u64)
+    assert gsegs.len() == 2u64
+    assert gsegs[0] == NavSpan { lo: 0u64, hi: 3u64 }
+    assert gsegs[1] == NavSpan { lo: 9u64, hi: 12u64 }
+
+    // 3. In-repo `.Std` definitions stay local when no mounted std-store is attached (`has_std_lib == false`),
+    // while mounted `.Std` definitions (`has_std_lib == true`) stay external.
+    let local_std = k2_index_row(
+        .None,
+        blood_core.DefName { pkg: "std", ns: "std", label: "Vec" },
+        "std/vec.blood",
+        false,
+        blood.PackageTrust.Std,
+    )
+    let in_repo_sets = scip_external_sets_for_defs([local_std.clone()], false)
+    assert in_repo_sets.std_pkgs.contains_str("std")
+    assert !in_repo_sets.external_pkgs.contains_str("std")
+    let mounted_sets = scip_external_sets_for_defs([local_std], true)
+    assert mounted_sets.external_pkgs.contains_str("std")
+
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("scip-correctness")?
+        defer { std.os.remove_all(dir) ?? () }
+        let proj = "$dir/proj"
+        let db = "$dir/db"
+        let out_file = "$dir/index.scip"
+        let out_missing = "$dir/missing.scip"
+        std.sys.Fs.make_dir_all("$proj/src")?
+
+        std.sys.Fs.write("$proj/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    entry: \"demo.main\"\n}\n",
+        ))?
+        // Documented + attributed `priv struct Box` with both `priv fn Box.get` and
+        // `pub fn Box.pub_get_a` (verifying `enclosing_range` starts on `///` and `pub` companions
+        // on a `priv` owner stay parented under the file-scoped `priv` type symbol).
+        // 0: namespace demo
+        // 1:
+        // 2: /// File-local box A.
+        // 3: @derive(Copy)
+        // 4: priv struct Box { priv a: i64 }
+        // 5: priv fn Box.get(b: Box) -> i64 { b.a }
+        // 6: pub fn Box.pub_get_a(b: Box) -> i64 { Box.get(b) }
+        // 7: pub fn use_a() -> i64 { let b = Box { a: 1 }; b.pub_get_a() }
+        std.sys.Fs.write("$proj/src/a.blood", std.bytes.of_str(
+            "namespace demo\n\n/// File-local box A.\n@derive(Copy)\npriv struct Box { priv a: i64 }\npriv fn Box.get(b: Box) -> i64 { b.a }\npub fn Box.pub_get_a(b: Box) -> i64 { Box.get(b) }\npub fn use_a() -> i64 { let b = Box { a: 1 }; b.pub_get_a() }\n",
+        ))?
+        std.sys.Fs.write("$proj/src/b.blood", std.bytes.of_str(
+            "namespace demo\n\npub fn main() -> i64 { use_a() }\n",
+        ))?
+
+        // Unmatched path filter must fail closed and never create the output file.
+        let (bad_res, _) = scip_test_run(proj, db, ["scip", "src/does_not_exist.blood", "-o", out_missing.clone()], .Compact)?
+        assert bad_res.code != 0u8
+        if !bad_res.text.contains("no source files matched path filter") {
+            assert bad_res.text == ""
+        }
+        assert !(std.sys.Fs.exists(out_missing)?)
+
+        let (rendered, idx) = scip_test_run(proj, db, ["scip", "-o", out_file.clone()], .Compact)?
+        if rendered.code != 0u8 { assert rendered.text == "" }
+        assert rendered.code == 0u8
+        let raw = std.sys.Fs.read(out_file)?
+        scip_assert_valid(idx, raw.view_of())
+        assert idx.documents.len() == 2u64
+        let doc_a = idx.documents[0]
+        assert doc_a.relative_path == "src/a.blood"
+
+        let pfx = "scip-blood blood demo 0.1.0 demo/"
+        let box_a = "${pfx}`src/a.blood`/Box#"
+        // `Box` in `a.blood` has `enclosing_range` starting on line 2 (`/// File-local box A.`) through line 4.
+        assert scip_doc_has_exact_occ(
+            doc_a,
+            box_a,
+            blood.scip.ROLE_DEFINITION,
+            blood.scip.Range.single(4i32, 12i32, 15i32),
+            .IdentifierType,
+            .Some(blood.scip.Range.multi(2i32, 0i32, 4i32, 31i32)),
+        )
+        // `pub fn Box.pub_get_a` and `priv fn Box.get` in `a.blood` stay parented under `box_a` (never phantom `demo/Box#`).
+        assert scip_doc_has_occ(doc_a, "${box_a}get().", blood.scip.ROLE_DEFINITION)
+        assert scip_doc_has_occ(doc_a, "${box_a}pub_get_a().", blood.scip.ROLE_DEFINITION)
+        // `Box` receiver in `priv fn Box.get` (line 5, cols 8..11) and `pub fn Box.pub_get_a` (line 6, cols 7..10) links to `box_a`.
+        assert scip_doc_has_exact_occ(doc_a, box_a, blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(5i32, 8i32, 11i32), .IdentifierType, .None)
+        assert scip_doc_has_exact_occ(doc_a, box_a, blood.scip.ROLE_READ_ACCESS, blood.scip.Range.single(6i32, 7i32, 10i32), .IdentifierType, .None)
+        assert !scip_doc_has_occ(doc_a, "${pfx}Box#pub_get_a().", blood.scip.ROLE_DEFINITION)
+
+        // In-repo `trust: .Std` package without explicit version emits `BLOOD_VERSION` (not `0.1.0`).
+        let std_proj = "$dir/std_proj"
+        let std_db = "$dir/std_db"
+        let std_out = "$dir/std.scip"
+        std.sys.Fs.make_dir_all("$std_proj/std")?
+        std.sys.Fs.write("$std_proj/workspace.blood", std.bytes.of_str(
+            "Workspace { members: [\"std\"] }\n",
+        ))?
+        std.sys.Fs.write("$std_proj/std/package.blood", std.bytes.of_str(
+            "Package {\n    name: \"std\"\n    trust: .Std\n}\n",
+        ))?
+        std.sys.Fs.write("$std_proj/std/lib.blood", std.bytes.of_str(
+            "namespace std\n\npub struct Token { pub v: i64 }\n",
+        ))?
+        let (std_res, std_idx) = scip_test_run(std_proj, std_db, ["scip", "-o", std_out.clone()], .Compact)?
+        if std_res.code != 0u8 { assert std_res.text == "" }
+        assert std_res.code == 0u8
+        let std_raw = std.sys.Fs.read(std_out)?
+        scip_assert_valid(std_idx, std_raw.view_of())
+        assert std_idx.documents.len() == 1u64
+        assert scip_doc_has_occ(
+            std_idx.documents[0],
+            "scip-blood blood std ${blood.BLOOD_VERSION} std/Token#",
+            blood.scip.ROLE_DEFINITION,
+        )
     }
 }
